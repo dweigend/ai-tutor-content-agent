@@ -1,14 +1,18 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 
 import pytest
 
+from ai_tutor_content_agent.bundle import compiler as bundle_compiler
 from ai_tutor_content_agent.bundle.calculator import (
     ExerciseTemplateRenderer,
     evaluate_expression,
@@ -25,6 +29,7 @@ from ai_tutor_content_agent.bundle.contracts import (
 )
 from ai_tutor_content_agent.bundle.verifier import verify_snapshot
 from ai_tutor_content_agent.sources.contracts import SourceSpan
+from ai_tutor_content_agent.sources.loader import LocalSourceLoader
 from ai_tutor_content_agent.workspace.contracts import (
     CheckRuleKind,
     DraftAlias,
@@ -35,10 +40,14 @@ from ai_tutor_content_agent.workspace.contracts import (
     DraftNode,
     DraftPracticeFamily,
     JsonValue,
+    OpKey,
     TargetInventory,
     TargetInventoryItem,
     WorkspaceSnapshot,
 )
+from ai_tutor_content_agent.workspace.store import SqliteWorkspace
+
+_SVG_ROOT = '<svg xmlns="http://www.w3.org/2000/svg"'
 
 
 @pytest.fixture
@@ -388,6 +397,50 @@ def test_inventory_gate(snapshot: WorkspaceSnapshot) -> None:
     assert "inventory_target" in {finding.code for finding in verify_snapshot(missing)}
 
 
+def test_inventory_rejects_added_source_with_unchanged_evidence(tmp_path: Path) -> None:
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    (sources / "lesson.txt").write_text("A lesson about addition.", encoding="utf-8")
+    loader = LocalSourceLoader()
+    initial = loader.load(sources)
+    evidence = (initial.spans[0].span_id,)
+
+    def key(tool: str) -> OpKey:
+        return OpKey(job_id="job", run_id="run", tool_call_id=tool)
+
+    with SqliteWorkspace(tmp_path / "workspace.sqlite", "course") as workspace:
+        workspace.ingest_sources(initial, key("ingest"))
+        workspace.freeze_inventory(
+            (
+                TargetInventoryItem(
+                    target_id="goal",
+                    kind="goal",
+                    title="Addition",
+                    required_source_span_ids=evidence,
+                    min_exercises=0,
+                ),
+            ),
+            key("freeze"),
+        )
+        workspace.upsert_node(
+            DraftNode(
+                id="goal", kind="goal", title="Addition", state="ready", source_span_ids=evidence
+            ),
+            key("goal"),
+        )
+        assert not verify_snapshot(workspace.snapshot())
+        (sources / "supplement.txt").write_text("Another lesson.", encoding="utf-8")
+        workspace.ingest_sources(loader.load(sources), key("ingest-supplement"))
+        updated = workspace.snapshot()
+
+    assert set(initial.spans).issubset(updated.spans)
+    report = _stage(updated, tmp_path / "stage")
+    assert not report.passed
+    assert [(finding.code, finding.severity) for finding in report.findings] == [
+        ("inventory_source_root", "error")
+    ]
+
+
 def test_missing_step_structure(snapshot: WorkspaceSnapshot) -> None:
     invalid = snapshot.model_copy(update={"edges": (), "materials": (), "checks": ()})
     assert {
@@ -534,34 +587,37 @@ def test_invalid_check_payload(
 @pytest.mark.parametrize(
     "svg",
     [
-        "<svg><script/></svg>",
-        "<svg><foreignObject/></svg>",
-        "<svg onload='start()'/>",
-        "<svg><a href='java&#x09;script:start()'/></svg>",
-        "<svg><image href='data:a'/></svg>",
-        '<svg><iframe xmlns="http://www.w3.org/1999/xhtml" srcdoc="&lt;p>Text"/></svg>',
-        '<svg><meta http-equiv="refresh" content="0;url=https://example.org"/></svg>',
-        '<svg><object data="https://example.org"/></svg>',
-        '<svg><image href="https://example.org/graphic.svg"/></svg>',
-        '<svg><use href="https://example.org/graphic.svg#a"/></svg>',
-        '<svg><a href="https://example.org"/></svg>',
-        "<svg><style>@import url(https://example.org/style.css)</style></svg>",
-        '<svg><path style="fill: red"/></svg>',
-        '<svg><path fill="url(https://example.org/gradient.svg#a)"/></svg>',
-        '<svg><path clip-path="url(#local) url(https://example.org/clip.svg#a)"/></svg>',
-        '<svg><path stroke="url(//#a)"/></svg>',
-        '<svg><path marker-end="url(#9marker)"/></svg>',
-        '<svg><path fill="u&#x5c;72l(https://example.org/fill.svg#a)"/></svg>',
-        '<svg><g xmlns="urn:foreign"/></svg>',
-        '<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="/a.svg#x"/></svg>',
-        '<svg><text id="java&#x9;script:alert"/></svg>',
-        "<?custom data?><svg/>",
-        "<?xml version='1.0'?><svg/>",
-        "<svg><?xml-stylesheet href='test.css'?></svg>",
-        "<!DOCTYPE svg [<!ENTITY x 'content'>]><svg>&x;</svg>",
-        "<!ENTITY x 'content'><svg/>",
-        "<svg>",
-        "<text/>",
+        f"{_SVG_ROOT}><script/></svg>",
+        f"{_SVG_ROOT}><foreignObject/></svg>",
+        f'{_SVG_ROOT} onload="start()"/>',
+        f'{_SVG_ROOT}><use href="java&#x09;script:start()"/></svg>',
+        f'{_SVG_ROOT}><use href="data:a"/></svg>',
+        f'{_SVG_ROOT}><iframe srcdoc="&lt;p>Text"/></svg>',
+        f'{_SVG_ROOT}><meta http-equiv="refresh" content="0;url=https://example.org"/></svg>',
+        f'{_SVG_ROOT}><object data="https://example.org"/></svg>',
+        f'{_SVG_ROOT}><image href="https://example.org/graphic.svg"/></svg>',
+        f'{_SVG_ROOT}><use href="https://example.org/graphic.svg#a"/></svg>',
+        f'{_SVG_ROOT}><a href="#local"/></svg>',
+        f"{_SVG_ROOT}><style>@import url(https://example.org/style.css)</style></svg>",
+        f'{_SVG_ROOT}><path style="fill: red"/></svg>',
+        f'{_SVG_ROOT}><path fill="url(https://example.org/gradient.svg#a)"/></svg>',
+        f'{_SVG_ROOT}><path clip-path="url(#local) url(https://example.org/clip.svg#a)"/></svg>',
+        f'{_SVG_ROOT}><path stroke="url(//#a)"/></svg>',
+        f'{_SVG_ROOT}><path marker-end="url(#9marker)"/></svg>',
+        f'{_SVG_ROOT}><path fill="u&#x5c;72l(https://example.org/fill.svg#a)"/></svg>',
+        f'{_SVG_ROOT}><g xmlns="urn:foreign"/></svg>',
+        f'{_SVG_ROOT} xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<use xlink:href="/a.svg#x"/></svg>',
+        f'{_SVG_ROOT}><text id="java&#x9;script:alert"/></svg>',
+        f"<?custom data?>{_SVG_ROOT}/>",
+        f'<?xml version="1.0"?>{_SVG_ROOT}/>',
+        f'{_SVG_ROOT}><?xml-stylesheet href="test.css"?></svg>',
+        f'<!DOCTYPE svg [<!ENTITY x "content">]>{_SVG_ROOT}>&x;</svg>',
+        f'<!ENTITY x "content">{_SVG_ROOT}/>',
+        f"{_SVG_ROOT}>",
+        '<text xmlns="http://www.w3.org/2000/svg"/>',
+        f"{_SVG_ROOT}><!--><img src=x onerror=alert(1)>--></svg>",
+        f"{_SVG_ROOT}><desc><![CDATA[><img src=x/>]]></desc></svg>",
     ],
 )
 def test_unsafe_svg(snapshot: WorkspaceSnapshot, svg: str) -> None:
@@ -589,6 +645,8 @@ def test_static_svg_supports_local_fragments(snapshot: WorkspaceSnapshot) -> Non
     ("node", "kind", "level", "content"),
     [
         ("step", "prompt", 0, "Private field: rule_payload."),
+        ("goal", "explanation", 0, "Private field: rule_payload."),
+        ("step", "explanation", 4, "For 5 × 5, the rule_payload uses 25."),
         ("step", "hint", 2, "Lösung: 25,0."),
         ("task", "hint", 3, "Correct answer: 2.5e1"),
         ("step", "hint", 2, "Antwort: 25"),
@@ -668,6 +726,149 @@ def test_spoiler_can_disclose_a_later_component(snapshot: WorkspaceSnapshot, con
         update={"checks": (check,), "materials": (*snapshot.materials, hint)}
     )
     assert [f.target_id for f in verify_snapshot(invalid) if f.code == "spoiler"] == ["hint"]
+
+
+@pytest.mark.parametrize(
+    ("rule_kind", "payload", "content", "spoiler"),
+    [
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}, "Antwort: 24,5", True),
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}, "Answer: 26", True),
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}, "Answer: 24", True),
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}, "Answer: 26.01", False),
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}, "Answer: 23.99", False),
+        (
+            "numeric_components",
+            {"components": {"x": 20, "y": 25}, "tolerance": 0.1},
+            "Solution: x = 10; y = 25.09",
+            True,
+        ),
+        (
+            "numeric_components",
+            {"components": {"x": 20, "y": 25}, "tolerance": 0.1},
+            "Solution: [19.95; 25.11]",
+            True,
+        ),
+        (
+            "numeric_components",
+            {"components": {"x": 20, "y": 25}, "tolerance": 0.1},
+            "Solution: x = 19.89; y = 25.11",
+            False,
+        ),
+        (
+            "numeric_components",
+            {"components": {"x": 20, "y": 25}},
+            "Solution: [20,25]",
+            True,
+        ),
+        (
+            "numeric_components",
+            {"components": {"x": 20, "y": 25}},
+            'Answer: {"a": 20, "b": 25}',
+            True,
+        ),
+        (
+            "numeric_components",
+            {"components": {"x": 20.25, "y": 30}},
+            "Solution: [20,25]",
+            False,
+        ),
+    ],
+)
+def test_numeric_spoiler_tolerance(
+    snapshot: WorkspaceSnapshot,
+    rule_kind: CheckRuleKind,
+    payload: dict[str, JsonValue],
+    content: str,
+    spoiler: bool,
+) -> None:
+    check = snapshot.checks[0].model_copy(update={"rule_kind": rule_kind, "rule_payload": payload})
+    prompt = snapshot.materials[0].model_copy(update={"text": content})
+    draft = snapshot.model_copy(update={"checks": (check,), "materials": (prompt,)})
+    assert [f.target_id for f in verify_snapshot(draft) if f.code == "spoiler"] == (
+        ["prompt"] if spoiler else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "target"),
+    [("source_ref", "prompt"), ("alias", "goal"), ("svg", "asset"), ("family", "task")],
+)
+def test_spoilers_in_public_metadata(
+    snapshot: WorkspaceSnapshot, tmp_path: Path, field: str, target: str
+) -> None:
+    check = snapshot.checks[0].model_copy(update={"rule_payload": {"expected": 25, "tolerance": 1}})
+    if field == "source_ref":
+        material = snapshot.materials[0].model_copy(update={"source_ref": "Antwort: 24,5"})
+        update = {"materials": (material,)}
+    elif field == "alias":
+        update = {"aliases": (DraftAlias(term="Answer: 26", node_id="goal"),)}
+    elif field == "family":
+        update = {"practice_families": (DraftPracticeFamily(task_id="task", family="Answer: 26"),)}
+    else:
+        asset = snapshot.media_assets[0].model_copy(
+            update={"svg": f"{_SVG_ROOT}><text>Answer&#58; 24.5</text></svg>"}
+        )
+        update = {"media_assets": (asset,)}
+    draft = snapshot.model_copy(update={"checks": (check,), **update})
+    report = _stage(draft, tmp_path / "stage")
+    assert not report.passed
+    assert report.staged_dir is None
+    assert [(f.code, f.target_id) for f in report.findings] == [("spoiler", target)]
+
+
+@pytest.mark.parametrize(
+    ("statement", "value", "error"),
+    [
+        ("UPDATE materials SET text = ?", "Answer: 26", "spoiler"),
+        ("UPDATE materials SET source_ref = ?", "Antwort: 24,5", "spoiler"),
+        (
+            "UPDATE materials SET node_id = 'goal', kind = 'explanation', text = ?",
+            "Private field: rule_payload",
+            "spoiler",
+        ),
+        (
+            "UPDATE materials SET kind = 'explanation', max_help = 4, text = ?",
+            "Parallel example with rule_payload",
+            "spoiler",
+        ),
+        ("UPDATE aliases SET term = ?", "Answer: 26", "spoiler"),
+        ("UPDATE nodes SET title = ? WHERE id = 'task'", "Answer: 26", "spoiler"),
+        (
+            "UPDATE media_assets SET svg = ?",
+            f"{_SVG_ROOT}><text>Answer: 26</text></svg>",
+            "spoiler",
+        ),
+        ("UPDATE practice_families SET family = ?", "Answer: 26", "spoiler"),
+        (
+            "UPDATE materials_fts SET text = ? WHERE material_id = 'prompt'",
+            "Answer: 26",
+            "Full-text index rows do not match",
+        ),
+    ],
+)
+def test_compiler_scans_public_database_after_write(
+    snapshot: WorkspaceSnapshot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    statement: str,
+    value: str,
+    error: str,
+) -> None:
+    check = snapshot.checks[0].model_copy(update={"rule_payload": {"expected": 25, "tolerance": 1}})
+    draft = snapshot.model_copy(update={"checks": (check,)})
+    write_public = bundle_compiler._write_public
+
+    def write_with_spoiler(path: Path, active: WorkspaceSnapshot, families: dict[str, str]) -> None:
+        write_public(path, active, families)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(statement, (value,))
+
+    monkeypatch.setattr(bundle_compiler, "_write_public", write_with_spoiler)
+    assert not verify_snapshot(draft)
+    stage = tmp_path / "stage"
+    with pytest.raises(VerificationFailedError, match=error):
+        _stage(draft, stage)
+    assert not list(stage.iterdir())
 
 
 def _stage(snapshot: WorkspaceSnapshot, path: Path) -> VerificationReport:
@@ -771,6 +972,66 @@ def test_stage_reuse_and_atomic_publish(snapshot: WorkspaceSnapshot, tmp_path: P
         assert db.execute(
             "SELECT material_id FROM materials_fts WHERE materials_fts MATCH 'product'"
         ).fetchall() == [("prompt",)]
+
+
+def test_concurrent_publish_reserves_destination(
+    snapshot: WorkspaceSnapshot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _stage(snapshot, tmp_path / "first")
+    second = _stage(snapshot, tmp_path / "second")
+    assert first.staged_dir and second.staged_dir
+    first_dir = Path(first.staged_dir)
+    dest = tmp_path / "releases" / "release"
+    entered_rename = Event()
+    allow_rename = Event()
+    rename = os.rename
+
+    def pause_first_rename(src: Path, dst: Path) -> None:
+        if src == first_dir and dst == dest:
+            entered_rename.set()
+            assert allow_rename.wait(timeout=5)
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", pause_first_rename)
+    compiler = ContractABundleCompiler()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner = pool.submit(compiler.publish_staged, first, release_dir=dest)
+        try:
+            assert entered_rename.wait(timeout=5)
+            loser = pool.submit(compiler.publish_staged, second, release_dir=dest)
+            with pytest.raises(PublishError, match="reserved"):
+                loser.result(timeout=5)
+        finally:
+            allow_rename.set()
+        published = winner.result(timeout=5)
+    assert published.release_dir == str(dest)
+    assert Path(second.staged_dir).is_dir()
+    assert [path for path in dest.parent.iterdir() if path.is_dir()] == [dest]
+
+
+def test_publish_can_retry_after_lock_holder_is_killed(
+    snapshot: WorkspaceSnapshot, tmp_path: Path
+) -> None:
+    report = _stage(snapshot, tmp_path / "stage")
+    dest = tmp_path / "release"
+    lock_hash = sha256(os.fsencode(dest.name)).hexdigest()
+    lock = dest.parent / f".publish-{lock_hash}.lock"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, os, signal, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "os.kill(os.getpid(), signal.SIGKILL)\n",
+            str(lock),
+        ],
+        check=False,
+        timeout=5,
+    )
+    assert result.returncode == -9 and lock.is_file()
+    published = ContractABundleCompiler().publish_staged(report, release_dir=dest)
+    assert published.release_dir == str(dest)
 
 
 @pytest.mark.parametrize(
@@ -907,6 +1168,35 @@ def test_restage_restores_displaced_directory_if_install_fails(
     assert list(tmp_path.iterdir()) == [destination]
 
 
+@pytest.mark.parametrize(
+    ("rule_kind", "payload"),
+    [
+        ("numeric_tolerance", {"expected": 25, "tolerance": 1}),
+        ("numeric_components", {"components": {"z": 3, "a": 5}, "tolerance": 1}),
+    ],
+)
+def test_outer_payload_key_order_does_not_change_verification_or_private_hash(
+    snapshot: WorkspaceSnapshot,
+    tmp_path: Path,
+    rule_kind: CheckRuleKind,
+    payload: dict[str, JsonValue],
+) -> None:
+    first_check = snapshot.checks[0].model_copy(
+        update={"rule_kind": rule_kind, "rule_payload": payload}
+    )
+    second_check = first_check.model_copy(update={"rule_payload": dict(reversed(payload.items()))})
+    first = _stage(snapshot.model_copy(update={"checks": (first_check,)}), tmp_path / "first")
+    second = _stage(snapshot.model_copy(update={"checks": (second_check,)}), tmp_path / "second")
+    assert first.staged_dir and second.staged_dir
+    assert first.verification_id == second.verification_id
+    with closing(sqlite3.connect(Path(first.staged_dir) / "private.sqlite")) as db:
+        (serialized,) = db.execute("SELECT rule_payload FROM checks").fetchone()
+    assert tuple(json.loads(serialized)) == tuple(sorted([*payload, "aspect_id", "task_id"]))
+    first_manifest = json.loads((Path(first.staged_dir) / "manifest.json").read_text())
+    second_manifest = json.loads((Path(second.staged_dir) / "manifest.json").read_text())
+    assert first_manifest["private_sha256"] == second_manifest["private_sha256"]
+
+
 def test_component_order_changes_verification_and_private_hash(
     snapshot: WorkspaceSnapshot, tmp_path: Path
 ) -> None:
@@ -923,9 +1213,9 @@ def test_component_order_changes_verification_and_private_hash(
     second = _stage(with_components({"a": 5, "z": 3}), tmp_path)
     assert first.staged_dir and second.staged_dir
     assert first.verification_id != second.verification_id
-    assert (Path(first.staged_dir) / "private.sqlite").read_bytes() != (
-        Path(second.staged_dir) / "private.sqlite"
-    ).read_bytes()
+    first_manifest = json.loads((Path(first.staged_dir) / "manifest.json").read_text())
+    second_manifest = json.loads((Path(second.staged_dir) / "manifest.json").read_text())
+    assert first_manifest["private_sha256"] != second_manifest["private_sha256"]
 
 
 def test_exercise_targeting_two_goals_is_rejected(snapshot: WorkspaceSnapshot) -> None:
@@ -998,13 +1288,11 @@ def test_required_aspect_requires_active_check_with_aspect_id(snapshot: Workspac
 @pytest.mark.parametrize(
     "svg",
     [
-        "<svg><circle r='1'/></svg>",
+        '<svg><circle r="1"/></svg>',
         '<svg xmlns="http://www.w3.org/2000/svg"><circle xmlns="" r="1"/></svg>',
-        '<svg xmlns="http://www.w3.org/2000/svg"><!--><img src=x onerror=alert(1)>--></svg>',
-        '<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[><img src=x/>]]></desc></svg>',
     ],
 )
-def test_svg_rejects_unqualified_comments_and_cdata(snapshot: WorkspaceSnapshot, svg: str) -> None:
+def test_svg_requires_qualified_root_and_children(snapshot: WorkspaceSnapshot, svg: str) -> None:
     asset = snapshot.media_assets[0].model_copy(update={"svg": svg})
     updated = snapshot.model_copy(update={"media_assets": (asset,)})
     codes = {f.code for f in verify_snapshot(updated)}
@@ -1023,3 +1311,53 @@ def test_exercise_template_renderer_conforms_to_port() -> None:
     )
     assert rendered.prompt == "Compute 2 + 5."
     assert rendered.rule_payload == {"expected": 7.0}
+
+
+@pytest.mark.parametrize(("node_id", "max_help"), [("goal", 0), ("step", 4)])
+def test_named_task_spoiler_is_blocked_across_nodes_and_help_levels(
+    snapshot: WorkspaceSnapshot, node_id: str, max_help: int
+) -> None:
+    leaked = DraftMaterial(
+        id="named-leak",
+        node_id=node_id,
+        kind="explanation",
+        text="For exercise task, the answer is 25.",
+        source_ref="lesson.txt",
+        max_help=max_help,
+        source_span_ids=(snapshot.spans[0].span_id,),
+        state="ready",
+    )
+    updated = snapshot.model_copy(update={"materials": (*snapshot.materials, leaked)})
+    assert "spoiler" in {f.code for f in verify_snapshot(updated)}
+
+
+@pytest.mark.parametrize("text", ["Solution: (20,25)", "Solution: 20,25", "Solution: [[20,25]]"])
+def test_unspaced_tuple_and_nested_json_component_spoilers_are_blocked(
+    snapshot: WorkspaceSnapshot, text: str
+) -> None:
+    check = snapshot.checks[0].model_copy(
+        update={
+            "rule_kind": "numeric_components",
+            "rule_payload": {"components": {"first": 20, "second": 25}},
+        }
+    )
+    hint = DraftMaterial(
+        id="tuple-leak",
+        node_id="step",
+        kind="hint",
+        text=text,
+        source_ref="lesson.txt",
+        max_help=1,
+        source_span_ids=(snapshot.spans[0].span_id,),
+        state="ready",
+    )
+    updated = snapshot.model_copy(
+        update={"checks": (check,), "materials": (*snapshot.materials, hint)}
+    )
+    assert "spoiler" in {f.code for f in verify_snapshot(updated)}
+
+
+def test_material_id_disclosing_private_rule_is_blocked(snapshot: WorkspaceSnapshot) -> None:
+    leaked_id = snapshot.materials[0].model_copy(update={"id": "exact_choice-hint"})
+    updated = snapshot.model_copy(update={"materials": (leaked_id,)})
+    assert "spoiler" in {f.code for f in verify_snapshot(updated)}

@@ -5,6 +5,11 @@ from math import isfinite
 from ..workspace.contracts import CheckRuleKind, JsonValue
 
 
+def canonical_rule_payload(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Sort the outer keys while retaining positional component order."""
+    return dict(sorted(payload.items()))
+
+
 def finite_number(value: object) -> bool:
     """Recognize numeric values representable by the consumer's float parser."""
     if not isinstance(value, int | float) or type(value) not in (int, float):

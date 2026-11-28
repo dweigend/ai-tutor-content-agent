@@ -30,6 +30,7 @@ from ai_tutor_content_agent.workspace.contracts import (
     NodeKind,
     OpKey,
     TargetInventoryItem,
+    WorkspaceSnapshot,
 )
 from ai_tutor_content_agent.workspace.store import SqliteWorkspace
 
@@ -85,7 +86,7 @@ _MATERIAL_ROWS: tuple[tuple[str, str, MaterialKind, int, str], ...] = (
     ("reading-definition", _PAGE, "definition", 0, "Combine groups by repeated addition."),
     ("choice-prompt", "choice", "prompt", 0, "Choose A for addition or B for subtraction."),
     ("number-prompt", "number", "prompt", 0, "What is one half of three?"),
-    ("ordered-prompt", "ordered-step", "prompt", 0, "Return the product and sum of two and three."),
+    ("ordered-prompt", "ordered-step", "prompt", 0, "Multiply 4 by 5, then add 5 to the product."),
     ("ordered-hint-1", "ordered-step", "hint", 1, "Identify both operations."),
     ("ordered-hint-2", "ordered-step", "hint", 2, "Write an expression for each operation."),
     (
@@ -149,7 +150,7 @@ def _seed_content(store: SqliteWorkspace, spans: tuple[str, ...]) -> None:
             target_id=_GOAL,
             aspect_id=_CONCEPT,
             rule_kind="numeric_components",
-            rule_payload={"components": {"product": 6, "addition": 5}},
+            rule_payload={"components": {"product": 20, "addition": 25}},
             source_span_ids=spans,
             state="ready",
         ),
@@ -179,7 +180,7 @@ def _seed_content(store: SqliteWorkspace, spans: tuple[str, ...]) -> None:
 
 
 @pytest.fixture
-def release(tmp_path: Path) -> Path:
+def course_snapshot(tmp_path: Path) -> WorkspaceSnapshot:
     sources = tmp_path / "sources"
     sources.mkdir()
     (sources / "course.md").write_text(
@@ -205,8 +206,12 @@ def release(tmp_path: Path) -> Path:
         _seed_graph(store, spans)
         _seed_content(store, spans)
         store.quarantine_item("discarded", "Outside required scope", _key("quarantine"))
-        snapshot = store.snapshot()
+        return store.snapshot()
 
+
+@pytest.fixture
+def release(tmp_path: Path, course_snapshot: WorkspaceSnapshot) -> Path:
+    snapshot = course_snapshot
     compiler = ContractABundleCompiler()
     report = compiler.verify_and_stage(
         snapshot, stage_root=tmp_path / "stage", revision="draft-3", release_revision="release-9"
@@ -266,6 +271,45 @@ def test_pinned_manifest_and_material_reader(release: Path) -> None:
         ).fetchall() == [("reading-definition",)]
 
 
+def test_pinned_reader_can_run_without_private_database(release: Path) -> None:
+    (release / "private.sqlite").unlink()
+
+    reader = SqliteCourseMaterialReader(release)
+    (course,) = reader.courses()
+    page = reader.material(course, ViewContext(ref=_PAGE))
+    assert isinstance(page, tuple)
+    assert [item.id for item in page] == ["reading-definition"]
+    assert reader.material(course, CourseContext(), query="repeated addition") == page
+    practice = reader.material(course, PracticeContext(ref="ordered"))
+    assert isinstance(practice, tuple)
+    assert {item.max_help for item in practice} == set(HelpLevel)
+    assert {item.task_id for item in reader.probe_candidates(course, _GOAL)} == {
+        "choice",
+        "number",
+        "ordered",
+        "open",
+    }
+    assert reader.media("diagram") == _SVG
+
+
+@pytest.mark.parametrize(
+    ("compartment", "adapter"),
+    [("public", SqliteCourseMaterialReader), ("private", SqliteCheckGrader)],
+)
+def test_pinned_adapter_rejects_database_digest_mismatch(
+    release: Path,
+    compartment: str,
+    adapter: type[SqliteCourseMaterialReader] | type[SqliteCheckGrader],
+) -> None:
+    with (release / f"{compartment}.sqlite").open("r+b") as database:
+        byte = database.read(1)
+        database.seek(0)
+        database.write(bytes([byte[0] ^ 1]))
+
+    with pytest.raises(ValueError, match=rf"Course {compartment} database SHA-256 mismatch"):
+        adapter(release)
+
+
 def test_pinned_grader_evaluates_all_rule_kinds(release: Path) -> None:
     manifest = BundleManifest(release)
     grader = SqliteCheckGrader(release)
@@ -285,15 +329,15 @@ def test_pinned_grader_evaluates_all_rule_kinds(release: Path) -> None:
     assert number.transfer_family == "decimals"
     assert grader.check(course, "number", "1.4").verdict is EvidenceVerdict.VERIFIED_ERROR
 
-    ordered = grader.check(course, "ordered-step", "6; 5")
+    ordered = grader.check(course, "ordered-step", "20; 25")
     assert ordered.verdict is EvidenceVerdict.VERIFIED_CORRECT
     assert ordered.scope is EvidenceScope.PARTIAL_ASPECT
     assert (ordered.task_id, ordered.goal_id, ordered.aspect_id) == ("ordered", _GOAL, _CONCEPT)
     assert ordered.transfer_family == "component-pair"
     assert ordered.checker_revision == "release-9"
-    assert grader.check(course, "ordered-step", "5; 6").verdict is EvidenceVerdict.VERIFIED_ERROR
+    assert grader.check(course, "ordered-step", "25; 20").verdict is EvidenceVerdict.VERIFIED_ERROR
     assert (
-        grader.check(course, "ordered-step", "6; 9").verdict
+        grader.check(course, "ordered-step", "20; 9").verdict
         is EvidenceVerdict.PARTIAL_UNDERSTANDING
     )
 
@@ -318,3 +362,30 @@ def test_pinned_grader_evaluates_all_rule_kinds(release: Path) -> None:
         assert tuple(json.loads(raw)["components"]) == ("product", "addition")
         raw = db.execute("SELECT rule_payload FROM checks WHERE step_id = 'open'").fetchone()[0]
         assert json.loads(raw) == {"task_id": "open"}
+
+
+def test_json_component_submission_is_correct_but_public_solution_is_a_spoiler(
+    release: Path, course_snapshot: WorkspaceSnapshot, tmp_path: Path
+) -> None:
+    submission = "[20,25]"
+    course = BundleManifest(release).course
+    graded = SqliteCheckGrader(release).check(course, "ordered-step", submission)
+    assert graded.verdict is EvidenceVerdict.VERIFIED_CORRECT
+
+    materials = tuple(
+        material.model_copy(update={"text": f"Solution: {submission}"})
+        if material.id == "ordered-prompt"
+        else material
+        for material in course_snapshot.materials
+    )
+    leaking_draft = course_snapshot.model_copy(update={"materials": materials})
+    report = ContractABundleCompiler().verify_and_stage(
+        leaking_draft,
+        stage_root=tmp_path / "leaking-stage",
+        revision="draft-4",
+        release_revision="release-10",
+    )
+    assert not report.passed and report.staged_dir is None
+    assert [(finding.code, finding.target_id) for finding in report.findings] == [
+        ("spoiler", "ordered-prompt")
+    ]

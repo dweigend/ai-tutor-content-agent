@@ -253,6 +253,7 @@ class WorkspaceDigest(_WorkspaceModel):
     quarantined_ids: tuple[str, ...]
     ids_truncated: bool
     op_count: int
+    latest_verification_id: str | None = None
     latest_verification_passed: bool | None
     latest_verification_matches_revision: bool
     budget: BudgetSummary

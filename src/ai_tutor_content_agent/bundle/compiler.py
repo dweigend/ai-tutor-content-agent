@@ -1,5 +1,6 @@
 """Compile, verify, and atomically publish Contract A v1 releases."""
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -9,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..workspace.contracts import DraftCheck, WorkspaceSnapshot
+from ._rules import canonical_rule_payload
 from .contracts import (
     PublishedRelease,
     PublishError,
@@ -16,7 +18,13 @@ from .contracts import (
     VerificationFailedError,
     VerificationReport,
 )
-from .verifier import active_snapshot, valid_identifier, verify_active_snapshot
+from .verifier import (
+    active_snapshot,
+    compiled_practice_families,
+    public_spoiler_findings,
+    valid_identifier,
+    verify_active_snapshot,
+)
 
 _PUBLIC_SCHEMA = """
 CREATE TABLE nodes(id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL);
@@ -72,13 +80,15 @@ def _write_public(path: Path, snapshot: WorkspaceSnapshot, families: dict[str, s
             SELECT m.id, n.title, m.text FROM materials AS m
             JOIN nodes AS n ON n.id = m.node_id ORDER BY m.id
         """)
+        db.commit()
+        db.execute("VACUUM")
 
 
 def _payload(check: DraftCheck) -> str:
     payload = {**check.rule_payload, "task_id": check.task_id}
     if check.aspect_id is not None:
         payload["aspect_id"] = check.aspect_id
-    return json.dumps(payload, ensure_ascii=False, sort_keys=False, allow_nan=False)
+    return json.dumps(canonical_rule_payload(payload), ensure_ascii=False, allow_nan=False)
 
 
 def _write_private(path: Path, snapshot: WorkspaceSnapshot, families: dict[str, str]) -> None:
@@ -98,6 +108,8 @@ def _write_private(path: Path, snapshot: WorkspaceSnapshot, families: dict[str, 
                 for c in snapshot.checks
             ),
         )
+        db.commit()
+        db.execute("VACUUM")
 
 
 def _hash_file(path: Path) -> str:
@@ -137,37 +149,47 @@ def _manifest_fingerprint(manifest: ReleaseManifest) -> str:
     return sha256(manifest.model_dump_json().encode("utf-8")).hexdigest()[:24]
 
 
-def _verify_public(path: Path) -> None:
+def _verify_public(path: Path, snapshot: WorkspaceSnapshot) -> None:
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_schema WHERE lower(name) = 'checks'").fetchone():
             raise ValueError("Public database contains private grading checks")
         db.execute(
             "SELECT material_id FROM materials_fts WHERE materials_fts MATCH ?", ('"fts-probe"',)
         ).fetchall()
-        if (
-            db.execute("SELECT count(*) FROM materials_fts").fetchone()
-            != db.execute("SELECT count(*) FROM materials").fetchone()
-        ):
-            raise ValueError("Full-text index does not cover all public materials")
+        finding = next(
+            public_spoiler_findings(
+                snapshot.checks,
+                nodes=db.execute("SELECT id, kind, title FROM nodes ORDER BY id"),
+                materials=db.execute(
+                    "SELECT id, node_id, kind, text, source_ref, max_help "
+                    "FROM materials ORDER BY id"
+                ),
+                aliases=db.execute("SELECT node_id, term FROM aliases ORDER BY term, node_id"),
+                media=db.execute("SELECT id, svg FROM media_assets ORDER BY id"),
+                families=db.execute(
+                    "SELECT task_id, family FROM practice_families ORDER BY task_id"
+                ),
+            ),
+            None,
+        )
+        if finding is not None:
+            raise ValueError(f"{finding.code} in compiled public database: {finding.message}")
+        indexed = db.execute(
+            "SELECT material_id, title, text FROM materials_fts ORDER BY material_id"
+        ).fetchall()
+        expected = db.execute(
+            "SELECT m.id, n.title, m.text FROM materials AS m JOIN nodes AS n ON m.node_id = n.id "
+            "ORDER BY m.id"
+        ).fetchall()
+        if indexed != expected:
+            raise ValueError("Full-text index rows do not match public materials and node titles")
 
 
 def _write_bundle(
     directory: Path, snapshot: WorkspaceSnapshot, report: VerificationReport
 ) -> ReleaseManifest:
     public_path, private_path = directory / "public.sqlite", directory / "private.sqlite"
-    explicit_families = {
-        check.task_id: check.transfer_family
-        for check in snapshot.checks
-        if check.transfer_family is not None
-    }
-    explicit_families.update(
-        (family.task_id, family.family) for family in snapshot.practice_families
-    )
-    families = {
-        node.id: explicit_families.get(node.id, node.id)
-        for node in snapshot.nodes
-        if node.kind == "exercise"
-    }
+    families = compiled_practice_families(snapshot)
     _write_public(public_path, snapshot, families)
     _write_private(private_path, snapshot, families)
     manifest = ReleaseManifest(
@@ -181,7 +203,7 @@ def _write_bundle(
         manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
     verified = _verify_files(directory)
-    _verify_public(public_path)
+    _verify_public(public_path, snapshot)
     return verified
 
 
@@ -205,6 +227,25 @@ def _install_stage(staged: Path, destination: Path, manifest: ReleaseManifest) -
     except OSError:
         os.rename(displaced, destination)
         raise
+
+
+def _publish_directory(staged: Path, destination: Path) -> None:
+    name_hash = sha256(os.fsencode(destination.name)).hexdigest()
+    lock = destination.parent / f".publish-{name_hash}.lock"
+    # Keep the inode stable so every cooperating publisher locks the same file.
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PublishError("Release destination is reserved by another publisher") from error
+        if _exists(destination):
+            raise PublishError("Release directory already exists")
+        with (staged / "manifest.json").open("r+b") as manifest:
+            os.fsync(manifest.fileno())
+        os.rename(staged, destination)
+    finally:
+        os.close(fd)
 
 
 class ContractABundleCompiler:
@@ -257,7 +298,11 @@ class ContractABundleCompiler:
         )
 
     def publish_staged(self, report: VerificationReport, *, release_dir: Path) -> PublishedRelease:
-        """Verify staged files and move the directory to a new release path."""
+        """Verify staged files and move the directory to a new release path.
+
+        Cooperating publishers are serialized with `fcntl.flock`. The `os.rename`
+        assumes no uncooperative writer concurrently creates an empty `release_dir`.
+        """
         if not report.passed or report.staged_dir is None:
             raise PublishError("Only a passing report with a staged directory can be published")
         staged = Path(report.staged_dir)
@@ -278,9 +323,7 @@ class ContractABundleCompiler:
             release_dir.parent.mkdir(parents=True, exist_ok=True)
             if staged.stat().st_dev != release_dir.parent.stat().st_dev:
                 raise PublishError("Stage and release directories must be on the same filesystem")
-            if _exists(release_dir):
-                raise PublishError("Release directory already exists")
-            os.rename(staged, release_dir)
+            _publish_directory(staged, release_dir)
         except (OSError, ValueError) as error:
             raise PublishError(f"Could not publish staged release: {error}") from error
         return PublishedRelease(

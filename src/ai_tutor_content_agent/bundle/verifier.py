@@ -1,8 +1,9 @@
 """Deterministic checks for the active Contract A draft."""
 
+import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from xml.etree import ElementTree
@@ -15,7 +16,12 @@ from ..workspace.contracts import (
     TargetInventory,
     WorkspaceSnapshot,
 )
-from ._rules import finite_number, nonempty_trimmed, valid_rule_payload
+from ._rules import (
+    canonical_rule_payload,
+    finite_number,
+    nonempty_trimmed,
+    valid_rule_payload,
+)
 from .contracts import VerificationFinding
 
 type _Edges = set[tuple[str, EdgeRelation, str]]
@@ -124,7 +130,9 @@ def active_snapshot(snapshot: WorkspaceSnapshot) -> WorkspaceSnapshot:
             "checks": tuple(
                 sorted(
                     (
-                        c
+                        c.model_copy(
+                            update={"rule_payload": canonical_rule_payload(c.rule_payload)}
+                        )
                         for c in snapshot.checks
                         if excluded.isdisjoint((c.step_id, c.task_id, c.target_id, c.aspect_id))
                     ),
@@ -189,6 +197,11 @@ def _inventory(
         return
     if inventory.course_id != snapshot.course_id:
         yield _error("inventory_course", "The frozen inventory belongs to another course")
+    if inventory.source_root_sha256 != snapshot.source_root_sha256:
+        yield _error(
+            "inventory_source_root",
+            "The active source bundle diverged from the frozen target inventory",
+        )
     ready = {node.id: node for node in snapshot.nodes if node.state == "ready"}
     exercise_ids: dict[str, set[str]] = defaultdict(set)
     aspects: dict[str, set[str]] = defaultdict(set)
@@ -491,97 +504,253 @@ def _answers(check: DraftCheck) -> tuple[str | float, ...]:
     return ()
 
 
-def _mentions(text: str, answer: str | float, *, at_start: bool = False) -> bool:
+def _tolerance(check: DraftCheck) -> float:
+    tolerance = check.rule_payload.get("tolerance", 0)
+    if isinstance(tolerance, int | float) and finite_number(tolerance):
+        return float(tolerance)
+    return 0.0
+
+
+def _mentions(text: str, answer: str | float, tolerance: float, *, at_start: bool = False) -> bool:
     prefix = "^" if at_start else r"(?<![\w.-])"
     if isinstance(answer, str):
         return bool(re.search(prefix + re.escape(answer) + r"(?!\w|[-.][\w])", text))
     return any(
-        float(match.group().replace(",", ".")) == answer
+        abs(float(match.group().replace(",", ".")) - answer) <= tolerance
         for match in re.finditer(prefix + _NUMBER, text)
     )
 
 
+def _json_numbers(value: object, depth: int = 0) -> Iterator[float]:
+    if isinstance(value, int | float) and finite_number(value):
+        yield float(value)
+    elif isinstance(value, str) and re.fullmatch(_NUMBER, value.strip()):
+        yield float(value.replace(",", "."))
+    elif depth < 2 and isinstance(value, dict):
+        for item in value.values():
+            yield from _json_numbers(item, depth + 1)
+    elif depth < 2 and isinstance(value, list):
+        for item in value:
+            yield from _json_numbers(item, depth + 1)
+
+
 def _labeled_components(value: str) -> Iterator[float]:
-    # Parse a leading list or named values, and stop on the first prose token.
+    if value.startswith(("[", "{")):
+        try:
+            decoded, _ = json.JSONDecoder().raw_decode(value)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            yield from _json_numbers(decoded)
+            return
+    # Parse a leading list or named values, including unspaced comma-separated tuples.
+    cleaned = value.lstrip("[({ ")
     offset = 0
-    while component := _COMPONENT.match(value, offset):
-        yield float(component[1].replace(",", "."))
-        separator = _COMPONENT_SEPARATOR.match(value, component.end())
+    while component := _COMPONENT.match(cleaned, offset):
+        token = component[1]
+        yield float(token.replace(",", "."))
+        if "," in token:
+            for piece in token.split(","):
+                if re.fullmatch(r"[+-]?[0-9]+", piece):
+                    yield float(piece)
+        separator = _COMPONENT_SEPARATOR.match(cleaned, component.end())
         if separator is None:
             break
         offset = separator.end()
 
 
-def _labeled_spoiler(text: str, answers: tuple[str | float, ...], *, components: bool) -> bool:
+def _labeled_spoiler(
+    text: str, answers: tuple[str | float, ...], tolerance: float, *, components: bool
+) -> bool:
     for label in _ANSWER_LABEL.finditer(text):
-        value = text[label.end() :].lstrip("`'\"“‘[({* ")
-        if any(_mentions(value, answer, at_start=True) for answer in answers):
-            return True
-        if components and any(component in answers for component in _labeled_components(value)):
+        value = text[label.end() :].lstrip("`'\"“‘* ")
+        if components:
+            if any(
+                abs(component - answer) <= tolerance
+                for component in _labeled_components(value)
+                for answer in answers
+                if isinstance(answer, float)
+            ):
+                return True
+        elif any(
+            _mentions(value.lstrip("[({ "), answer, tolerance, at_start=True) for answer in answers
+        ):
             return True
     return False
 
 
-def _spoiler_findings(
-    snapshot: WorkspaceSnapshot, nodes: dict[str, DraftNode]
+def public_spoiler_findings(
+    checks: tuple[DraftCheck, ...],
+    *,
+    nodes: Iterable[tuple[str, str, str]],
+    materials: Iterable[tuple[str, str, str, str, str, int]],
+    aliases: Iterable[tuple[str, str]],
+    media: Iterable[tuple[str, str]],
+    families: Iterable[tuple[str, str]],
 ) -> Iterator[VerificationFinding]:
-    checks: dict[str, list[DraftCheck]] = defaultdict(list)
-    for check in snapshot.checks:
-        checks[check.task_id].append(check)
-        if check.step_id != check.task_id:
-            checks[check.step_id].append(check)
-    for node in nodes.values():
-        if node.kind in {"exercise", "check_step"} and _has_spoiler(node.title, checks[node.id]):
-            yield _error(
-                "spoiler",
-                "Public exercise title discloses a private grading rule or answer",
-                node.id,
-            )
-    yield from _material_spoilers(snapshot, nodes, checks)
+    """Scan the same public fields in a draft or a closed, compiled database."""
+    exercise_nodes = set()
+    node_titles: dict[str, str] = {}
+    for node_id, kind, title in nodes:
+        node_titles[node_id] = title
+        if kind in {"exercise", "check_step"}:
+            exercise_nodes.add(node_id)
+        if _has_spoiler(node_id, checks) or _has_spoiler(title, checks):
+            yield _spoiler("node title", node_id)
+    yield from _material_spoilers(materials, exercise_nodes, node_titles, checks)
+    yield from _named_spoilers("alias", aliases, checks)
+    for asset_id, svg in media:
+        if (
+            _has_spoiler(asset_id, checks)
+            or _has_spoiler(svg, checks)
+            or _svg_text_has_spoiler(svg, checks)
+        ):
+            yield _spoiler("SVG media", asset_id)
+    yield from _named_spoilers("practice family", families, checks)
+
+
+def _named_spoilers(
+    field: str, values: Iterable[tuple[str, str]], checks: tuple[DraftCheck, ...]
+) -> Iterator[VerificationFinding]:
+    for target_id, value in values:
+        if _has_spoiler(value, checks):
+            yield _spoiler(field, target_id)
+
+
+def _spoiler(field: str, target: str) -> VerificationFinding:
+    return _error("spoiler", f"Public {field} discloses a private grading rule or answer", target)
+
+
+def compiled_practice_families(snapshot: WorkspaceSnapshot) -> dict[str, str]:
+    """Resolve the family values exposed to the consumer for each exercise."""
+    explicit = {
+        check.task_id: check.transfer_family
+        for check in snapshot.checks
+        if check.transfer_family is not None
+    }
+    explicit.update((family.task_id, family.family) for family in snapshot.practice_families)
+    return {
+        node.id: explicit.get(node.id, node.id)
+        for node in snapshot.nodes
+        if node.kind == "exercise"
+    }
+
+
+def _names_task(text: str, check: DraftCheck, node_titles: dict[str, str]) -> bool:
+    refs = {
+        ref.casefold().strip()
+        for ref in (
+            check.task_id,
+            check.step_id,
+            node_titles.get(check.task_id, ""),
+            node_titles.get(check.step_id, ""),
+        )
+        if ref.strip()
+    }
+    return any(re.search(rf"(?<!\w){re.escape(ref)}(?!\w)", text) for ref in refs)
+
+
+def _named_task_spoiler(
+    text: str, checks: tuple[DraftCheck, ...], node_titles: dict[str, str]
+) -> bool:
+    if not _ANSWER_LABEL.search(text):
+        return False
+    return any(
+        _names_task(text, check, node_titles) and _has_labeled_answer(text, (check,))
+        for check in checks
+    )
 
 
 def _material_spoilers(
-    snapshot: WorkspaceSnapshot, nodes: dict[str, DraftNode], checks: dict[str, list[DraftCheck]]
+    materials: Iterable[tuple[str, str, str, str, str, int]],
+    exercise_nodes: set[str],
+    node_titles: dict[str, str],
+    checks: tuple[DraftCheck, ...],
 ) -> Iterator[VerificationFinding]:
+    checks_by_node: dict[str, list[DraftCheck]] = defaultdict(list)
+    for check in checks:
+        for node_id in {check.task_id, check.step_id}:
+            checks_by_node[node_id].append(check)
+
+    rows = tuple(materials)
     prompts: dict[str, list[str]] = defaultdict(list)
-    for material in snapshot.materials:
-        if material.kind == "prompt" and material.text.strip():
-            prompts[material.node_id].append(material.text.casefold().strip())
-    for material in snapshot.materials:
-        node = nodes.get(material.node_id)
-        if node is None or node.kind not in {"exercise", "check_step"}:
-            continue
-        if material.max_help < 4:
-            spoiler = _has_spoiler(material.text, checks[node.id])
-        else:
-            spoiler = _reuses_prompt_and_answer(material.text.casefold(), checks[node.id], prompts)
-        if spoiler:
-            yield _error(
-                "spoiler",
-                "Public exercise material discloses a private grading rule or answer",
-                material.id,
-            )
+    for _, node_id, kind, text, _, _ in rows:
+        if kind == "prompt" and text.strip():
+            prompts[node_id].append(text.casefold().strip())
+    for material_id, node_id, _, text, source_ref, max_help in rows:
+        text, source_ref = text.casefold(), source_ref.casefold()
+        if _has_spoiler(material_id, checks):
+            yield _spoiler("material id", material_id)
+        elif _PRIVATE_MARKER.search(source_ref) or _has_labeled_answer(source_ref, checks):
+            yield _spoiler("material source reference", material_id)
+        elif _PRIVATE_MARKER.search(text) or _named_task_spoiler(text, checks, node_titles):
+            yield _spoiler("material text", material_id)
+        elif node_id in exercise_nodes and _exercise_material_has_spoiler(
+            text, max_help, checks_by_node[node_id], prompts
+        ):
+            yield _spoiler("exercise material", material_id)
 
 
-def _has_spoiler(content: str, checks: list[DraftCheck]) -> bool:
+def _exercise_material_has_spoiler(
+    text: str,
+    max_help: int,
+    checks: list[DraftCheck],
+    prompts: dict[str, list[str]],
+) -> bool:
+    if max_help < 4:
+        return _has_labeled_answer(text, checks)
+    return _reuses_prompt_and_answer(text, checks, prompts)
+
+
+def _has_spoiler(content: str, checks: Sequence[DraftCheck]) -> bool:
     text = content.casefold()
-    return bool(_PRIVATE_MARKER.search(text)) or any(
-        _labeled_spoiler(text, answers, components=check.rule_kind == "numeric_components")
+    return bool(_PRIVATE_MARKER.search(text)) or _has_labeled_answer(text, checks)
+
+
+def _has_labeled_answer(text: str, checks: Sequence[DraftCheck]) -> bool:
+    if not _ANSWER_LABEL.search(text):
+        return False
+    return any(
+        _labeled_spoiler(
+            text, answers, _tolerance(check), components=check.rule_kind == "numeric_components"
+        )
         for check in checks
         if (answers := _answers(check))
     )
+
+
+def _svg_text_has_spoiler(svg: str, checks: tuple[DraftCheck, ...]) -> bool:
+    if _DECLARATION.search(svg):
+        return False
+    try:
+        root = ElementTree.fromstring(svg)
+    except (ElementTree.ParseError, ValueError):
+        return False
+    text_tags = {f"{_SVG_NAMESPACE}{name}" for name in ("text", "title", "desc")}
+    for element in root.iter():
+        if any(_has_spoiler(value, checks) for value in element.attrib.values()):
+            return True
+        if element.tag in text_tags and _has_spoiler("".join(element.itertext()), checks):
+            return True
+    return False
 
 
 def _reuses_prompt_and_answer(
     text: str, checks: list[DraftCheck], prompts: dict[str, list[str]]
 ) -> bool:
-    return any(
-        prompt in text and all(_mentions(text.replace(prompt, " "), answer) for answer in answers)
-        for check in checks
-        if (answers := _answers(check))
-        for node_id in {check.task_id, check.step_id}
-        for prompt in prompts[node_id]
-    )
+    for check in checks:
+        answers = _answers(check)
+        if not answers:
+            continue
+        tolerance = _tolerance(check)
+        for node_id in {check.task_id, check.step_id}:
+            for prompt in prompts[node_id]:
+                remaining = text.replace(prompt, " ")
+                if remaining != text and all(
+                    _mentions(remaining, answer, tolerance) for answer in answers
+                ):
+                    return True
+    return False
 
 
 def _duplicate_findings(snapshot: WorkspaceSnapshot) -> Iterator[VerificationFinding]:
@@ -623,7 +792,16 @@ def verify_active_snapshot(snapshot: WorkspaceSnapshot) -> Iterator[Verification
     yield from _metadata_findings(snapshot, nodes)
     yield from _family_findings(snapshot, nodes)
     yield from _media_findings(snapshot)
-    yield from _spoiler_findings(snapshot, nodes)
+    yield from public_spoiler_findings(
+        snapshot.checks,
+        nodes=((n.id, n.kind, n.title) for n in snapshot.nodes),
+        materials=(
+            (m.id, m.node_id, m.kind, m.text, m.source_ref, m.max_help) for m in snapshot.materials
+        ),
+        aliases=((a.node_id, a.term) for a in snapshot.aliases),
+        media=((a.id, a.svg) for a in snapshot.media_assets),
+        families=compiled_practice_families(snapshot).items(),
+    )
 
 
 def verify_snapshot(snapshot: WorkspaceSnapshot) -> tuple[VerificationFinding, ...]:

@@ -36,8 +36,8 @@ STDLIB = {
     "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys"},
     "sources": BASE_STDLIB,
     "workspace": BASE_STDLIB | {"sqlite3", "threading"},
-    "bundle": BASE_STDLIB | {"ast", "graphlib", "os", "sqlite3", "tempfile", "xml"},
-    "agent": BASE_STDLIB | {"asyncio", "os", "time"},
+    "bundle": BASE_STDLIB | {"ast", "fcntl", "graphlib", "os", "sqlite3", "tempfile", "xml"},
+    "agent": BASE_STDLIB | {"asyncio", "os", "stat", "time"},
     "api": BASE_STDLIB | {"asyncio", "http", "ipaddress", "secrets"},
 }
 THIRD_PARTY = {
@@ -75,6 +75,8 @@ def _import_targets(node: ast.Import | ast.ImportFrom, package: str) -> list[tup
 def _allowed(area: str, module: str, member: str, *, is_contracts: bool = False) -> bool:
     root, _, submodule = module.partition(".")
     if root != PACKAGE:
+        if area == "agent" and is_contracts and root == "pydantic_ai":
+            return False
         return root in STDLIB[area] | THIRD_PARTY[area]
     if area == "__main__" and not submodule and member == "__version__":
         return True
@@ -284,6 +286,8 @@ def test_dynamic_execution_examples(statement: str) -> None:
     [
         ("workspace", "from .store import WorkspaceStore"),
         ("bundle", "from .compiler import Compiler"),
+        ("agent", "from .routing import ModelRouteFactory"),
+        ("agent", "from pydantic_ai.models import Model"),
     ],
 )
 def test_contracts_module_cannot_reexport_concrete_siblings(area: str, sibling: str) -> None:
@@ -305,7 +309,7 @@ def test_regular_attribute_lookup_is_allowed() -> None:
     assert not _dynamic_references(ast.parse('getattr(item, "name")'))
 
 
-@pytest.mark.parametrize("area", ["sources", "workspace", "bundle"])
+@pytest.mark.parametrize("area", ["sources", "workspace", "bundle", "agent"])
 def test_contract_package_initializers_contain_only_docstrings(area: str) -> None:
     tree = ast.parse((PACKAGE_ROOT / area / "__init__.py").read_bytes())
     assert ast.get_docstring(tree)

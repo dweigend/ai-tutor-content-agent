@@ -841,7 +841,7 @@ class SqliteWorkspace:
         staged_dir: str,
         report_json: str,
     ) -> VerificationStamp:
-        """Record a verification stamp without changing the draft revision."""
+        """Record the current staging attempt without changing the draft revision."""
         stamp = VerificationStamp(
             verification_id=verification_id,
             workspace_revision=workspace_revision,
@@ -853,10 +853,17 @@ class SqliteWorkspace:
         with self._transaction(write=True):
             if workspace_revision > self._metadata()["revision"]:
                 raise InvalidReferenceError(f"Unknown workspace revision: {workspace_revision}")
-            self._db.execute(
-                "INSERT INTO verification (verification_id, data) VALUES (?, ?)",
+            recorded = self._db.execute(
+                """INSERT INTO verification (verification_id, data) VALUES (?, ?)
+                ON CONFLICT(verification_id) DO UPDATE SET seq = excluded.seq, data = excluded.data
+                WHERE json_extract(verification.data, '$.workspace_revision') =
+                    json_extract(excluded.data, '$.workspace_revision')
+                AND json_extract(verification.data, '$.passed') =
+                    json_extract(excluded.data, '$.passed')""",
                 (verification_id, stamp.model_dump_json()),
             )
+            if recorded.rowcount != 1:
+                raise InvalidReferenceError("Verification ID is bound to a different result")
         return stamp
 
     def record_budget(
@@ -1101,6 +1108,7 @@ class SqliteWorkspace:
                 )
                 > max_ids,
                 op_count=self._db.execute("SELECT count(*) FROM ops_log").fetchone()[0],
+                latest_verification_id=stamp.verification_id if stamp is not None else None,
                 latest_verification_passed=stamp.passed if stamp is not None else None,
                 latest_verification_matches_revision=(
                     stamp is not None
