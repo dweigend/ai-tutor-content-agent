@@ -24,7 +24,14 @@ pdf = ["pypdf>=5.0,<7"]
 ai-tutor-content-agent = "ai_tutor_content_agent.__main__:main"
 
 [dependency-groups]
-dev = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=0.24", "ruff", "ty"]
+dev = [
+  "ai-tutor-core @ git+https://github.com/dweigend/ai-tutor-core.git@0235b0a41543f16564ab26815d3da051e1d77089",
+  "httpx>=0.28",
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "ruff",
+  "ty",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ai_tutor_content_agent"]

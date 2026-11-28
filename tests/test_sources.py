@@ -284,6 +284,17 @@ def test_vtt_span_ids_track_normalized_locators_and_duplicate_occurrences(
     assert retimed.span_id != second.span_id
 
 
+def test_vtt_zero_padded_hours_preserve_locator_and_span_id(tmp_path: Path) -> None:
+    source = tmp_path / "captions.vtt"
+    loader = LocalSourceLoader()
+    source.write_text("WEBVTT\n\n00:01.000 --> 01:02:03.000\nSame cue\n", encoding="utf-8")
+    (original,) = loader.load(source).spans
+    source.write_text("WEBVTT\n\n000:00:01.000 --> 0001:02:03.000\nSame cue\n", encoding="utf-8")
+    (padded,) = loader.load(source).spans
+    assert padded.locator == original.locator == "00:00:01.000-01:02:03.000"
+    assert padded.span_id == original.span_id
+
+
 def test_yaml_invalid_date_raises_source_load_error(tmp_path: Path) -> None:
     source = tmp_path / "dates.yaml"
     source.write_text("due: 2025-02-30\n", encoding="utf-8")

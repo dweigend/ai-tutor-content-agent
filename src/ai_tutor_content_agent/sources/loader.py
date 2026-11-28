@@ -161,6 +161,13 @@ def _markdown(lines: _Lines) -> Iterator[_Part]:
         hierarchy = next_hierarchy
 
 
+def _canonical_timestamp(stamp: str) -> str:
+    if stamp.count(":") == 2:
+        hours, rest = stamp.split(":", 1)
+        return f"{hours.lstrip('0').zfill(2)}:{rest}"
+    return f"00:{stamp}"
+
+
 def _vtt(lines: _Lines) -> Iterator[_Part]:
     for start, stop in _blocks(lines):
         first = lines.lines[start].split(maxsplit=1)[0]
@@ -174,8 +181,8 @@ def _vtt(lines: _Lines) -> Iterator[_Part]:
             raise SourceLoadError(f"Invalid WebVTT cue timing at line {timing + 1}")
         if timing + 1 >= stop:
             continue
-        stamps = [stamp if stamp.count(":") == 2 else f"00:{stamp}" for stamp in match.groups()]
-        part = lines.part(timing + 1, stop, "-".join(stamps))
+        locator = "-".join(_canonical_timestamp(stamp) for stamp in match.groups())
+        part = lines.part(timing + 1, stop, locator)
         text = _CUE_TAG.sub("", part.text)
         text = _ENTITY_REF.sub(_decode_entity, text)
         yield _Part(part.locator, part.start, part.end, _normalize(text))

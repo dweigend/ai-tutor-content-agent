@@ -1,6 +1,6 @@
 # AI Tutor Content Agent · Architecture
 
-The content agent prepares course material from local sources and publishes an immutable Contract A v1 release for the read-only consumer in `ai-tutor-core`. This document defines the target runtime. The current package provides the module boundaries, CLI command parsing, and foundation checks.
+The content agent prepares course material from local sources and publishes an immutable Contract A v1 release for the read-only consumer in `ai-tutor-core`. This document defines the target runtime architecture and module boundaries.
 
 ## System Boundary
 
@@ -49,7 +49,7 @@ The compiler emits all required public tables plus `practice_families`, `media_a
 | Database | Table | Fields and semantics |
 | --- | --- | --- |
 | `public.sqlite` (required) | `nodes` | `id, kind, title`. Kinds are `goal`, `concept`, `page`, `exercise`, `check_step`, and `module`. |
-| | `edges` | `src, relation, dst`. Directions: `exercise -> goal` (`targets`), `exercise -> check_step` (`contains`), `check_step -> concept` (`targets_aspect`), `concept -> goal` (`aspect_of`), `node -> prerequisite` (`requires`). |
+| | `edges` | `src, relation, dst`. Directions: `exercise -> goal` (exactly one goal per exercise) or `concept -> goal` (`targets`), `exercise -> check_step` (exactly one exercise parent per step) or `module -> node` (`contains`), `check_step\|exercise -> concept` (`targets_aspect`), `concept -> goal` (`aspect_of`), `node -> prerequisite` (`requires`). |
 | | `materials` | `id, node_id, kind, text, source_ref, max_help`. Kinds are `prompt`, `definition`, `hint`, and `explanation`. Help levels range from 0 to 4 (`prompt`/`definition`/`explanation` default to 0; graded `hint` uses 1–3; level 4 is a worked parallel example). |
 | | `aliases` | `term, node_id` |
 | `public.sqlite` (optional) | `practice_families` | `task_id, family` |

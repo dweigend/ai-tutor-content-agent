@@ -36,7 +36,7 @@ STDLIB = {
     "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys"},
     "sources": BASE_STDLIB,
     "workspace": BASE_STDLIB | {"sqlite3", "threading"},
-    "bundle": BASE_STDLIB | {"ast", "os", "shutil", "sqlite3", "struct", "tempfile", "xml"},
+    "bundle": BASE_STDLIB | {"ast", "graphlib", "os", "sqlite3", "tempfile", "xml"},
     "agent": BASE_STDLIB | {"asyncio", "os", "time"},
     "api": BASE_STDLIB | {"asyncio", "http", "ipaddress", "secrets"},
 }
@@ -279,17 +279,24 @@ def test_dynamic_execution_examples(statement: str) -> None:
     assert _dynamic_references(ast.parse(statement))
 
 
-def test_contracts_module_cannot_reexport_concrete_siblings() -> None:
+@pytest.mark.parametrize(
+    ("area", "sibling"),
+    [
+        ("workspace", "from .store import WorkspaceStore"),
+        ("bundle", "from .compiler import Compiler"),
+    ],
+)
+def test_contracts_module_cannot_reexport_concrete_siblings(area: str, sibling: str) -> None:
     assert _forbidden_imports(
-        ast.parse("from .store import WorkspaceStore"),
-        "workspace",
-        f"{PACKAGE}.workspace",
+        ast.parse(sibling),
+        area,
+        f"{PACKAGE}.{area}",
         is_contracts=True,
     )
     assert not _forbidden_imports(
         ast.parse("from ..sources.contracts import SourceSpan"),
-        "workspace",
-        f"{PACKAGE}.workspace",
+        area,
+        f"{PACKAGE}.{area}",
         is_contracts=True,
     )
 
@@ -298,7 +305,7 @@ def test_regular_attribute_lookup_is_allowed() -> None:
     assert not _dynamic_references(ast.parse('getattr(item, "name")'))
 
 
-@pytest.mark.parametrize("area", ["sources", "workspace"])
+@pytest.mark.parametrize("area", ["sources", "workspace", "bundle"])
 def test_contract_package_initializers_contain_only_docstrings(area: str) -> None:
     tree = ast.parse((PACKAGE_ROOT / area / "__init__.py").read_bytes())
     assert ast.get_docstring(tree)

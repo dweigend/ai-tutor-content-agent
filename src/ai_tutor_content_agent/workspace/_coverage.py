@@ -37,7 +37,7 @@ def inventory_missing(
                 steps[edge.src].add(edge.dst)
             case "aspect_of", ("concept", "goal"):
                 aspects[edge.dst].add(edge.src)
-            case "targets_aspect", ("check_step", "concept"):
+            case "targets_aspect", (("exercise" | "check_step"), "concept"):
                 step_aspects[edge.src].add(edge.dst)
 
     missing = []
@@ -47,7 +47,10 @@ def inventory_missing(
             continue
         related = exercises[item.target_id]
         exercised_aspects = {
-            aspect for task in related for step in steps[task] for aspect in step_aspects[step]
+            aspect
+            for task in related
+            for part in {task} | steps[task]
+            for aspect in step_aspects[part]
         }
         if len(related) < item.min_exercises or not set(item.required_aspects) <= (
             aspects[item.target_id] & exercised_aspects

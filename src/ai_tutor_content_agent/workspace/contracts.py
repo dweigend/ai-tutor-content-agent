@@ -93,6 +93,13 @@ class DraftCheck(_WorkspaceModel):
     state: ItemState = "draft"
     revision: int = Field(default=1, ge=1)
 
+    @field_validator("rule_version", mode="before")
+    @classmethod
+    def _validate_rule_version(cls, value: object) -> int:
+        if type(value) is not int or value != 1:
+            raise ValueError("rule_version must be integer 1")
+        return value
+
     @model_validator(mode="after")
     def _validate_rule_identity(self) -> "DraftCheck":
         if {"task_id", "aspect_id"}.intersection(self.rule_payload):
@@ -108,8 +115,8 @@ def _component_order(check: DraftCheck) -> tuple[str, ...]:
 
 
 def draft_content_sha256(draft: DraftNode | DraftMaterial | DraftCheck | DraftMediaAsset) -> str:
-    """Hash draft content independently of its revision and state."""
-    content = draft.model_dump(mode="json", exclude={"revision", "state"})
+    """Hash the stored draft for optimistic concurrency, including state and revision."""
+    content = draft.model_dump(mode="json")
     order = _component_order(draft) if isinstance(draft, DraftCheck) else ()
     canonical = json.dumps([content, order], sort_keys=True, separators=(",", ":"), allow_nan=False)
     return sha256(canonical.encode("utf-8")).hexdigest()

@@ -79,11 +79,11 @@ def _revision_for(draft: _VersionedDraft, previous: _VersionedDraft | None) -> i
     return 1 if previous is None else previous.revision + int(not _same_draft(previous, draft))
 
 
-_LINE_RANGE_SUFFIX = re.compile(r" · L[0-9]+-L[0-9]+(?:#[0-9]+)?$")
+_LINE_RANGE_SUFFIX = re.compile(r"(?:^| · )L[0-9]+-L[0-9]+(?:#[0-9]+)?$")
 
 
 def _semantic_locator(span: SourceSpan) -> str:
-    if span.format == "markdown":
+    if span.format in {"markdown", "text"}:
         return _LINE_RANGE_SUFFIX.sub("", span.locator)
     return span.locator
 

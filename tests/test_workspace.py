@@ -1,5 +1,5 @@
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
@@ -250,6 +250,44 @@ def test_inventory_freezes_and_retains_targets_after_draft_deletion(
     inventory = workspace.snapshot().inventory
     assert inventory is not None and inventory.items == items
     assert workspace.digest().inventory_total == 2
+
+
+def test_inventory_covers_direct_exercise_aspect(
+    workspace: SqliteWorkspace, tmp_path: Path
+) -> None:
+    sources = _ingest_lesson(workspace, tmp_path)
+    spans = (sources.spans[-1].span_id,)
+    _seed_nodes(workspace)
+    workspace.delete_node("step", _key("remove-child-step"))
+    edges = (
+        DraftEdge(src="exercise", relation="targets", dst="goal"),
+        DraftEdge(src="concept", relation="aspect_of", dst="goal"),
+        DraftEdge(src="exercise", relation="targets_aspect", dst="concept"),
+    )
+    for index, edge in enumerate(edges):
+        workspace.upsert_edge(edge, _key(f"edge-{index}"))
+    workspace.upsert_material(
+        _material(span_ids=spans).model_copy(update={"kind": "prompt"}),
+        _key("prompt"),
+    )
+    workspace.upsert_check(
+        _check(span_ids=spans).model_copy(update={"step_id": "exercise", "aspect_id": "concept"}),
+        _key("direct-check"),
+    )
+    workspace.freeze_inventory(
+        (
+            TargetInventoryItem(
+                target_id="goal",
+                kind="goal",
+                title="Differentiate",
+                required_aspects=("concept",),
+                min_exercises=1,
+            ),
+        ),
+        _key("freeze"),
+    )
+    assert workspace.digest().inventory_covered == 1
+    assert workspace.digest().inventory_missing == ()
 
 
 def test_replay_pins_original_revision_and_detects_conflicts(workspace: SqliteWorkspace) -> None:
@@ -507,7 +545,7 @@ def test_optimistic_preconditions_are_checked_after_exact_replay(tmp_path: Path)
     ):
         original = _goal()
         revision = workspace.upsert_node(original, _key("original"), base_revision=0)
-        expected = draft_content_sha256(original)
+        expected = draft_content_sha256(workspace.snapshot().nodes[0])
         edit = original.model_copy(update={"title": "Edited by another writer"})
         key = _key("edit")
         first = writer.upsert_node(
@@ -531,11 +569,42 @@ def test_optimistic_preconditions_are_checked_after_exact_replay(tmp_path: Path)
             workspace.upsert_node(edit, key, base_revision=2, expected_content_sha256=expected)
         with pytest.raises(IdempotencyConflictError):
             workspace.upsert_node(
-                edit, key, base_revision=1, expected_content_sha256=draft_content_sha256(edit)
+                edit,
+                key,
+                base_revision=1,
+                expected_content_sha256=draft_content_sha256(before.nodes[0]),
             )
         assert workspace.snapshot() == before
         assert workspace.digest().workspace_revision == before.workspace_revision == 2
         assert workspace.list_ops() == ops
+
+
+def test_adding_requires_edge_rejects_late_ready_upserts(workspace: SqliteWorkspace) -> None:
+    workspace.upsert_node(_goal(), _key("goal"))
+    workspace.upsert_node(
+        DraftNode(id="prerequisite", kind="concept", title="Algebra", state="ready"),
+        _key("prerequisite"),
+    )
+    ready = workspace.snapshot()
+    goal = next(node for node in ready.nodes if node.id == "goal")
+    assert goal.state == "ready"
+    expected = draft_content_sha256(goal)
+
+    workspace.upsert_edge(
+        DraftEdge(src="goal", relation="requires", dst="prerequisite"),
+        _key("requires"),
+    )
+    stale, ops = workspace.snapshot(), workspace.list_ops()
+    stale_goal = next(node for node in stale.nodes if node.id == "goal")
+    assert stale_goal.state == "stale"
+    assert stale_goal.revision == goal.revision + 1
+
+    with pytest.raises(ConcurrencyConflictError, match="Draft content"):
+        workspace.upsert_node(goal, _key("late-hash"), expected_content_sha256=expected)
+    assert workspace.snapshot() == stale and workspace.list_ops() == ops
+    with pytest.raises(ConcurrencyConflictError, match="revision"):
+        workspace.upsert_node(goal, _key("late-revision"), base_revision=ready.workspace_revision)
+    assert workspace.snapshot() == stale and workspace.list_ops() == ops
 
 
 def test_each_draft_mutation_checks_base_revision(
@@ -582,13 +651,14 @@ def _assert_content_precondition[T: DraftMaterial | DraftMediaAsset | DraftCheck
     mutate: _Overwrite[T],
     draft: T,
     edit: T,
+    stored: Callable[[], T],
 ) -> None:
-    expected = draft_content_sha256(draft)
     before, ops = workspace.snapshot(), workspace.list_ops()
     with pytest.raises(ConcurrencyConflictError):
-        mutate(draft, _key(f"new-{call}"), expected_content_sha256=expected)
+        mutate(draft, _key(f"new-{call}"), expected_content_sha256="0" * 64)
     assert workspace.snapshot() == before and workspace.list_ops() == ops
     mutate(draft, _key(f"new-{call}"))
+    expected = draft_content_sha256(stored())
     key = _key(f"edit-{call}")
     first = mutate(edit, key, expected_content_sha256=expected)
     before, ops = workspace.snapshot(), workspace.list_ops()
@@ -610,6 +680,7 @@ def test_all_content_preconditions_guard_existing_drafts(workspace: SqliteWorksp
         workspace.upsert_material,
         material,
         material.model_copy(update={"text": "New"}),
+        lambda: workspace.snapshot().materials[0],
     )
     _assert_content_precondition(
         workspace,
@@ -617,6 +688,7 @@ def test_all_content_preconditions_guard_existing_drafts(workspace: SqliteWorksp
         workspace.upsert_media_asset,
         asset,
         asset.model_copy(update={"svg": "<svg />"}),
+        lambda: workspace.snapshot().media_assets[0],
     )
     _assert_content_precondition(
         workspace,
@@ -624,13 +696,14 @@ def test_all_content_preconditions_guard_existing_drafts(workspace: SqliteWorksp
         workspace.upsert_check,
         check,
         check.model_copy(update={"transfer_family": "new"}),
+        lambda: workspace.snapshot().checks[0],
     )
 
     before, ops = workspace.snapshot(), workspace.list_ops()
     with pytest.raises(ConcurrencyConflictError):
         workspace.delete_node("goal", _key("stale-delete"), expected_content_sha256="0" * 64)
     assert workspace.snapshot() == before and workspace.list_ops() == ops
-    expected = draft_content_sha256(_goal())
+    expected = draft_content_sha256(next(node for node in before.nodes if node.id == "goal"))
     key = _key("delete")
     receipt = workspace.delete_node("goal", key, expected_content_sha256=expected)
     assert workspace.delete_node("goal", key, expected_content_sha256=expected).replayed
@@ -640,7 +713,7 @@ def test_all_content_preconditions_guard_existing_drafts(workspace: SqliteWorksp
     assert workspace.list_ops()[-1].op_key == key.canonical
 
 
-def test_draft_hash_ignores_state_revision_and_unordered_keys() -> None:
+def test_draft_hash_captures_state_revision_and_component_order() -> None:
     check = _check().model_copy(
         update={
             "rule_kind": "numeric_components",
@@ -648,17 +721,19 @@ def test_draft_hash_ignores_state_revision_and_unordered_keys() -> None:
         }
     )
     same_content = check.model_copy(
-        update={
-            "state": "stale",
-            "revision": 8,
-            "rule_payload": {"tolerance": 1, "components": {"x": 1, "y": 2}},
-        }
+        update={"rule_payload": {"tolerance": 1, "components": {"x": 1, "y": 2}}}
     )
     reordered = check.model_copy(
         update={"rule_payload": {"components": {"y": 2, "x": 1}, "tolerance": 1}}
     )
     assert draft_content_sha256(check) == draft_content_sha256(same_content)
     assert draft_content_sha256(check) != draft_content_sha256(reordered)
+    assert draft_content_sha256(check) != draft_content_sha256(
+        check.model_copy(update={"state": "stale"})
+    )
+    assert draft_content_sha256(check) != draft_content_sha256(
+        check.model_copy(update={"revision": 8})
+    )
 
 
 @pytest.mark.parametrize(
@@ -729,7 +804,10 @@ def test_ingest_rejects_tampered_span_hash_atomically(
 def test_reingest_detects_changed_span_provenance_with_stable_id(
     workspace: SqliteWorkspace, tmp_path: Path, change: str
 ) -> None:
-    bundle = _ingest_lesson(workspace, tmp_path)
+    source = tmp_path / "lesson.md"
+    source.write_text("# Intro\nSource lesson", encoding="utf-8")
+    bundle = LocalSourceLoader().load(source)
+    workspace.ingest_sources(bundle, _key("lesson"))
     (span,) = bundle.spans
     (doc,) = bundle.documents
     _seed_graph(workspace)
@@ -744,9 +822,10 @@ def test_reingest_detects_changed_span_provenance_with_stable_id(
             update={"text": "Edited", "text_sha256": sha256(b"Edited").hexdigest()}
         )
     elif change == "locator":
-        updated = span.model_copy(update={"locator": "L9-L9"})
+        assert span.locator == "Intro · L1-L2"
+        updated = span.model_copy(update={"locator": "Other · L1-L2"})
     elif change == "document":
-        updated = span.model_copy(update={"doc_id": "new-doc", "relative_path": "new.txt"})
+        updated = span.model_copy(update={"doc_id": "new-doc", "relative_path": "new.md"})
         doc = doc.model_copy(
             update={"doc_id": updated.doc_id, "relative_path": updated.relative_path}
         )
@@ -963,11 +1042,12 @@ def test_draft_check_rejects_identity_in_rule_payload(field: str) -> None:
         DraftCheck.model_validate(check)
 
 
-def test_draft_check_rejects_non_v1_rule() -> None:
+@pytest.mark.parametrize("version", [2, True, 1.0])
+def test_draft_check_rejects_invalid_rule_version(version: object) -> None:
     check = _check()
     assert check.rule_version == 1
-    with pytest.raises(ValidationError, match="rule_version"):
-        DraftCheck.model_validate(check.model_dump() | {"rule_version": 2})
+    with pytest.raises(ValidationError, match="rule_version must be integer 1"):
+        DraftCheck.model_validate(check.model_dump() | {"rule_version": version})
 
 
 def test_quarantine_is_not_an_item_state() -> None:
@@ -1005,11 +1085,19 @@ def test_transitive_prereq_edit_invalidates_check_via_target_fk(
     assert checks["step"].state == "stale"
 
 
-def test_markdown_line_shift_reingest_preserves_ready_state(
-    workspace: SqliteWorkspace, tmp_path: Path
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("course.md", "# Intro\nBody line.\n"),
+        ("course.md", "Body line.\n"),
+        ("course.txt", "Body line.\n"),
+    ],
+)
+def test_line_shift_reingest_preserves_ready_state(
+    workspace: SqliteWorkspace, tmp_path: Path, filename: str, content: str
 ) -> None:
-    doc = tmp_path / "course.md"
-    doc.write_text("# Intro\nBody line.\n", encoding="utf-8")
+    doc = tmp_path / filename
+    doc.write_text(content, encoding="utf-8")
     loader = LocalSourceLoader()
     first = loader.load(doc)
     workspace.ingest_sources(first, _key("ingest-1"))
@@ -1019,9 +1107,10 @@ def test_markdown_line_shift_reingest_preserves_ready_state(
         _key("goal"),
     )
 
-    doc.write_text("\n\n# Intro\nBody line.\n", encoding="utf-8")
+    doc.write_text("\n\n" + content, encoding="utf-8")
     second = loader.load(doc)
     assert second.spans[0].span_id == span_id
+    assert second.spans[0].locator != first.spans[0].locator
     receipt = workspace.ingest_sources(second, _key("ingest-2"))
     assert receipt.stale_node_ids == ()
     assert workspace.snapshot().nodes[0].state == "ready"
