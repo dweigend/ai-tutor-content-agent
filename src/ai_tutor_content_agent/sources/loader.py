@@ -1,10 +1,13 @@
 """Local parsers for course source files."""
 
 import json
+import os
 import re
+import stat
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -269,28 +272,54 @@ def _sha(raw: bytes) -> str:
     return sha256(raw).hexdigest()
 
 
-def _walk(root: Path) -> Iterator[Path]:
-    def on_error(exc: OSError) -> None:
-        raise exc
-
-    for directory, subdirectories, files in root.walk(on_error=on_error):
-        subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
-        for name in sorted(files):
-            if name.startswith("."):
-                continue
-            path = directory / name
-            if path.is_symlink():
-                raise SourceLoadError(f"Symbolic links are unsupported: {path.relative_to(root)}")
-            if path.suffix.lower() in _FORMATS and path.is_file():
-                yield path
-
-
-def _load_file(path: Path, relative_path: str) -> tuple[SourceDocument, tuple[SourceSpan, ...]]:
-    source_format = _FORMATS.get(path.suffix.lower())
-    if source_format is None:
-        raise UnsupportedSourceError(f"Unsupported source format: {relative_path}")
+@contextmanager
+def _open_directory(
+    path: str | Path, *, parent_fd: int | None = None, follow_symlinks: bool = False
+) -> Generator[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if not follow_symlinks:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=parent_fd)
     try:
-        raw = path.read_bytes()
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise SourceLoadError("Expected a source directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+type _LoadedFile = tuple[SourceDocument, tuple[SourceSpan, ...]]
+
+
+def _walk(directory_fd: int, prefix: Path) -> Iterator[_LoadedFile]:
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            path = prefix / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                with _open_directory(entry.name, parent_fd=directory_fd) as child_fd:
+                    yield from _walk(child_fd, path)
+            elif entry.is_symlink() or (
+                path.suffix.lower() in _FORMATS and entry.is_file(follow_symlinks=False)
+            ):
+                yield _load_file(directory_fd, path)
+
+
+def _load_file(directory_fd: int, path: Path) -> _LoadedFile:
+    relative_path = path.as_posix()
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise SourceLoadError(f"Expected a regular source file: {relative_path}")
+            source_format = _FORMATS.get(path.suffix.lower())
+            if source_format is None:
+                raise UnsupportedSourceError(f"Unsupported source format: {relative_path}")
+            with os.fdopen(fd, "rb", closefd=False) as file:
+                raw = file.read()
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise SourceLoadError(f"Could not read {relative_path}: {type(exc).__name__}") from exc
     doc_id = f"doc:{_sha(relative_path.encode('utf-8'))}"
@@ -344,25 +373,45 @@ def _load_file(path: Path, relative_path: str) -> tuple[SourceDocument, tuple[So
 class LocalSourceLoader:
     """Read supported files. Directory loads skip hidden entries and unknown extensions."""
 
+    def __init__(self, directory_root: Path | None = None) -> None:
+        """Optionally anchor directory requests beneath a configured root."""
+        self._directory_root = directory_root
+
+    @contextmanager
+    def _source_directory(self, path: Path) -> Generator[int]:
+        root = self._directory_root if self._directory_root is not None else path
+        parts = path.relative_to(root).parts
+        if ".." in parts:
+            raise SourceLoadError("Source paths cannot contain traversal")
+        with ExitStack() as stack:
+            fd = stack.enter_context(_open_directory(root))
+            for part in parts:
+                fd = stack.enter_context(_open_directory(part, parent_fd=fd))
+            yield fd
+
+    def validate_directory(self, path: Path) -> None:
+        """Check that a requested directory can be opened beneath the root."""
+        with self._source_directory(path):
+            pass
+
     def load(self, root: Path) -> SourceBundle:
         """Load normalized spans, retaining supported empty files in the document digest."""
         try:
-            if ".." in root.parts or any(path.is_symlink() for path in (root, *root.parents)):
-                raise SourceLoadError("Source roots cannot contain traversal or symbolic links")
-            if root.is_file():
-                return self._bundle(root.parent, (root,))
-            if root.is_dir():
-                paths = sorted(_walk(root), key=lambda path: path.relative_to(root).as_posix())
-                return self._bundle(root, paths)
-            raise SourceLoadError(f"Source root is not a file or directory: {root.name}")
+            if self._directory_root is None:
+                if ".." in root.parts:
+                    raise SourceLoadError("Source paths cannot contain traversal")
+                if root.is_file():
+                    with _open_directory(root.parent, follow_symlinks=True) as fd:
+                        return self._bundle((_load_file(fd, Path(root.name)),))
+            with self._source_directory(root) as fd:
+                return self._bundle(_walk(fd, Path()))
         except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
             raise SourceLoadError(f"Could not load {root.name}: {type(exc).__name__}") from exc
 
-    def _bundle(self, root: Path, paths: Iterable[Path]) -> SourceBundle:
+    def _bundle(self, files: Iterable[_LoadedFile]) -> SourceBundle:
         documents: list[SourceDocument] = []
         spans: list[SourceSpan] = []
-        for path in paths:
-            document, file_spans = _load_file(path, path.relative_to(root).as_posix())
+        for document, file_spans in sorted(files, key=lambda pair: pair[0].relative_path):
             documents.append(document)
             spans.extend(file_spans)
         pairs = [(doc.relative_path, doc.content_sha256) for doc in documents]

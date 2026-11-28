@@ -5,8 +5,10 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import PrepareOutputTools, ProcessHistory
@@ -51,8 +53,10 @@ from .contracts import (
     FaqProposal,
     Finish,
     FrozenRouteMap,
+    JobCancellation,
     JobEvent,
     PrereqProposal,
+    PublicJobOutcome,
     QuizProposal,
     RenderedExerciseProposal,
     default_editorial_config,
@@ -134,9 +138,13 @@ class OrchestratorDeps:
     latest_report: VerificationReport | None = None
     event_seq: int = 0
     history_keep_recent: int = 8
+    cancel_event: JobCancellation = field(default_factory=JobCancellation)
     _delegated_usage: RunUsage = field(default_factory=RunUsage, init=False, repr=False)
     _active_usage_limits: UsageLimits | None = field(default=None, init=False, repr=False)
     editorial_rounds_used: dict[str, int] = field(default_factory=dict, init=False)
+    last_blocked_code: Literal["usage_limit_exceeded", "model_behavior", "model_blocked"] | None = (
+        field(default=None, init=False)
+    )
 
     @property
     def effective_usage_limits(self) -> UsageLimits:
@@ -251,6 +259,7 @@ def _mutate(
     target: str | None,
     apply: Callable[[OpKey], MutationReceipt],
 ) -> dict[str, JsonValue]:
+    ctx.deps.cancel_event.check()
     try:
         receipt = apply(_op_key(ctx))
     except (WorkspaceError, SourceLoadError) as error:
@@ -306,11 +315,15 @@ async def verify_and_stage_bundle(ctx: RunContext[OrchestratorDeps]) -> dict[str
     deps = ctx.deps
     snapshot = deps.workspace.snapshot()
     try:
-        report = deps.compiler.verify_and_stage(
-            snapshot,
-            stage_root=deps.stage_root,
-            revision=deps.revision,
-            release_revision=deps.release_revision,
+        report = await deps.cancel_event.run_io(
+            partial(
+                deps.compiler.verify_and_stage,
+                snapshot,
+                stage_root=deps.stage_root,
+                revision=deps.revision,
+                release_revision=deps.release_revision,
+                commit_guard=deps.cancel_event.commit,
+            )
         )
     except BundleError as error:
         deps.latest_report = None
@@ -352,11 +365,15 @@ def _register_graph_tools(tools: FunctionToolset[OrchestratorDeps]) -> None:
         root = deps.source_dir
         if root is None:
             return _inspect_step(ctx, None, {"error": "No source directory was configured"})
+        try:
+            bundle = await deps.cancel_event.run_io(partial(deps.sources.load, root))
+        except SourceLoadError as error:
+            return _inspect_step(ctx, None, {"error": str(error)})
         return _mutate(
             ctx,
             None,
             lambda key: deps.workspace.ingest_sources(
-                deps.sources.load(root),
+                bundle,
                 key,
                 base_revision=base_revision,
             ),
@@ -765,28 +782,24 @@ def _emit(deps: OrchestratorDeps, event_type: str, payload: dict[str, JsonValue]
         )
 
 
-def _emit_tool_event(deps: OrchestratorDeps, event: AgentStreamEvent) -> None:
-    if isinstance(event, ToolCallEvent):
-        _emit(
-            deps,
-            "tool_call",
-            {
-                "tool_name": event.part.tool_name,
-                "tool_call_id": event.tool_call_id,
-                "kind": event.event_kind,
-            },
-        )
-    elif isinstance(event, ToolResultEvent):
-        _emit(
-            deps,
-            "tool_result",
-            {
-                "tool_name": event.part.tool_name,
-                "tool_call_id": event.tool_call_id,
-                "kind": event.event_kind,
-                "outcome": event.part.outcome,
-            },
-        )
+def _emit_tool_event(
+    deps: OrchestratorDeps,
+    event: AgentStreamEvent,
+    tool_names: set[str],
+    call_ids: dict[str, str],
+) -> None:
+    if not isinstance(event, (ToolCallEvent, ToolResultEvent)):
+        return
+    name = event.part.tool_name
+    public_id = call_ids.setdefault(event.tool_call_id, str(len(call_ids) + 1))
+    payload: dict[str, JsonValue] = {
+        "tool_name": name if name in tool_names else "unknown",
+        "tool_call_id": public_id,
+        "kind": event.event_kind,
+    }
+    if isinstance(event, ToolResultEvent):
+        payload["outcome"] = event.part.outcome
+    _emit(deps, "tool_call" if isinstance(event, ToolCallEvent) else "tool_result", payload)
 
 
 async def _stream_output(
@@ -795,6 +808,11 @@ async def _stream_output(
     deps: OrchestratorDeps,
     usage: RunUsage,
 ) -> Finish | Blocked:
+    tool_names = {"finish", "blocked"}
+    for toolset in agent.toolsets:
+        if isinstance(toolset, FunctionToolset):
+            tool_names.update(toolset.tools)
+    call_ids: dict[str, str] = {}
     async with agent.run_stream_events(
         prompt,
         deps=deps,
@@ -803,17 +821,42 @@ async def _stream_output(
         run_id=deps.run_id,
     ) as events:
         async for event in events:
+            deps.cancel_event.check()
             if isinstance(event, AgentRunResultEvent):
                 output = event.result.output
                 if isinstance(output, (Finish, Blocked)):
                     return output
                 raise AgentError("Unexpected orchestrator output")
-            _emit_tool_event(deps, event)
+            _emit_tool_event(deps, event, tool_names, call_ids)
     raise AgentError("The model stream ended without an orchestrator result")
+
+
+def project_outcome(
+    outcome: Finish | Blocked,
+    workspace: WorkspacePort,
+    *,
+    blocked_code: Literal["usage_limit_exceeded", "model_behavior", "model_blocked"] | None = None,
+) -> PublicJobOutcome:
+    """Build the public outcome from validated workspace state and server-side codes."""
+    digest = workspace.digest(max_ids=0)
+    effective_blocked_code: (
+        Literal["usage_limit_exceeded", "model_behavior", "model_blocked"] | None
+    ) = None
+    if isinstance(outcome, Blocked):
+        effective_blocked_code = blocked_code or "model_blocked"
+    return PublicJobOutcome(
+        kind="finished" if isinstance(outcome, Finish) else "blocked",
+        verification_id=digest.latest_verification_id if isinstance(outcome, Finish) else None,
+        workspace_revision=digest.workspace_revision,
+        blocked_code=effective_blocked_code,
+        quarantined_count=digest.quarantined_count,
+        missing_target_count=digest.inventory_total - digest.inventory_covered,
+    )
 
 
 async def run_orchestrator(prompt: str, deps: OrchestratorDeps) -> Finish | Blocked:
     """Run a job to a validated terminal output and record attributable usage."""
+    deps.cancel_event.check()
     model, route = deps.route_factory.resolve(
         "orchestrator",
         deps.frozen_routes,
@@ -823,11 +866,16 @@ async def run_orchestrator(prompt: str, deps: OrchestratorDeps) -> Finish | Bloc
     usage = RunUsage()
     deps._delegated_usage = RunUsage()
     deps.editorial_rounds_used.clear()
+    deps.last_blocked_code = None
     _emit(deps, "run_started", {"run_id": deps.run_id, "route": route})
     deps._active_usage_limits = deps.effective_usage_limits
+    blocked_code: Literal["usage_limit_exceeded", "model_behavior", "model_blocked"] | None = None
     try:
         outcome = await _stream_output(agent, prompt, deps, usage)
+        if isinstance(outcome, Blocked):
+            blocked_code = "model_blocked"
     except UsageLimitExceeded:
+        blocked_code = "usage_limit_exceeded"
         digest = deps.workspace.digest(max_ids=_ALL_IDS)
         outcome = Blocked(
             reason="usage_limit_exceeded",
@@ -836,6 +884,7 @@ async def run_orchestrator(prompt: str, deps: OrchestratorDeps) -> Finish | Bloc
             summary="The shared model usage limit was reached.",
         )
     except UnexpectedModelBehavior:
+        blocked_code = "model_behavior"
         digest = deps.workspace.digest(max_ids=_ALL_IDS)
         outcome = Blocked(
             reason="model_behavior",
@@ -853,12 +902,14 @@ async def run_orchestrator(prompt: str, deps: OrchestratorDeps) -> Finish | Bloc
             route,
             usage - deps._delegated_usage,
         )
+    deps.last_blocked_code = blocked_code
+    public_outcome = project_outcome(outcome, deps.workspace, blocked_code=blocked_code)
     _emit(
         deps,
         "run_completed",
         {
             "status": "completed" if isinstance(outcome, Finish) else "blocked",
-            "outcome": outcome.model_dump(mode="json"),
+            "outcome": public_outcome.model_dump(mode="json"),
         },
     )
     return outcome

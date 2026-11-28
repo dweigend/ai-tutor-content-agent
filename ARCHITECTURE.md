@@ -32,7 +32,7 @@ flowchart TD
 | Area | Responsibility | Allowed project imports |
 | --- | --- | --- |
 | `sources` | Read local Markdown, TXT, VTT, YAML and optional PDF. Normalize content into immutable, hash-pinned source spans. Use the standard library, Pydantic, PyYAML and optional pypdf. | None outside its own area. |
-| `workspace` | Own the private SQLite WAL store for source spans, the draft graph, and the frozen Target Inventory (Soll-Inventar). The inventory keeps required targets in scope even if draft nodes are deleted. Persist an append-only, idempotent Ops-Log keyed by `job:run:tool_call_id`. Propagate `stale` state and expose a compact status digest and budget ledger. | `sources.contracts` |
+| `workspace` | Own the private SQLite WAL store for source spans, the draft graph, and the frozen Target Inventory (Soll-Inventar). The inventory keeps required targets in scope even if draft nodes are deleted. Its source root hash is immutable after freeze. Persist an append-only, idempotent Ops-Log keyed by `job:run:tool_call_id`. Propagate `stale` state and expose a compact status digest and budget ledger. | `sources.contracts` |
 | `bundle` | Compile and deterministically verify Contract A v1. | `sources.contracts`, `workspace.contracts`. Runtime imports of `pydantic_ai`, `ai_tutor_core`, and FastAPI are forbidden. |
 | `agent` | Run the orchestrator, delegate specialist work, and route model requests. This area alone imports `pydantic_ai`. | `sources.contracts`, `workspace.contracts`, `bundle.contracts` |
 | `api` | Adapt the job service to FastAPI and run jobs in process with `asyncio.Task`. | `workspace.contracts`, `agent.contracts`. No direct SQLite or model SDK access. |
@@ -69,12 +69,12 @@ Every check uses `rule_version = 1`. In each JSON `rule_payload`, `task_id` is t
 
 An open payload is `{"task_id": "<exercise_id>"}` with an optional `aspect_id`. It carries no grading fields. The grader returns `unverifiable_or_alternative` and preserves task attribution.
 
-The verifier checks DAG acyclicity, source-span grounding, the restricted template and expression calculator, and spoilers. Public reads use only `public.sqlite`. The compiler stages a verified revision under `stage/<verification_id>/`. Publication atomically renames that directory on the same filesystem without rebuilding it.
+The verifier checks DAG acyclicity, source-span grounding, the restricted template and expression calculator, and spoilers. It raises an `inventory_source_root` finding if the current source root differs from the one pinned by the inventory. Public reads use only `public.sqlite`. The compiler stages a verified revision under `stage/<verification_id>/`. Publication atomically renames that directory on the same filesystem without rebuilding it.
 
 ## Orchestrator
 
 - Drive the native loop with `orchestrator.run_stream_events()`. Supply the current workspace digest through `@orchestrator.instructions`. Use two `FunctionToolset` instances with parallel `read_tools` and `write_tools(sequential=True)`.
-- Set `output_type=[ToolOutput(Finish, name="finish"), ToolOutput(Blocked, name="blocked")]`. The PydanticAI 2.76.0 defaults are `final_result_Finish` and `final_result_Blocked`, so the default finish tool would escape a filter keyed to `"finish"`. `PrepareOutputTools` filters on that exact name and exposes it only when the staged verification report passed and matches the current workspace revision. Recheck both conditions in `@orchestrator.output_validator`. Paket 3 loop tests must check the exposed output tools before verification, after verification passes, and after a subsequent workspace mutation.
+- Set `output_type=[ToolOutput(Finish, name="finish"), ToolOutput(Blocked, name="blocked")]`. The PydanticAI 2.76.0 defaults are `final_result_Finish` and `final_result_Blocked`, so the default finish tool would escape a filter keyed to `"finish"`. `PrepareOutputTools` filters on that exact name and exposes it only when the staged verification report passed and matches the current workspace revision. Recheck both conditions in `@orchestrator.output_validator`. Loop tests check the exposed output tools before verification, after verification passes, and after a subsequent workspace mutation.
 - Use `ProcessHistory` to replace older tool returns with compact stubs while preserving every tool call and return ID. A watchdog detects stalls or oscillation and quarantines affected work.
 - Delegate to `prereq`, `quiz`, `exercise`, and `faq` specialists with isolated context and shared `UsageLimits`. Exercise generation uses schemas and templates. An optional critic or blind solver can check for spoilers.
 - Run editorial work as Conception → Author → separate Editor. Apply Mayer's Coherence, Signaling, Segmenting, and Personalization principles. Explain concepts before jargon and use three to five configurable few-shot reference texts. The Editor reviews independently and returns structured revision requests to the Author when it finds defects. Allow up to two revision rounds per item within the shared `UsageLimits` budget. Escalate or quarantine unresolved items when either limit is reached.
@@ -91,7 +91,11 @@ Use one route factory to map roles to models. Freeze that mapping when the job s
 
 ## HTTP Adapter
 
-The API binds to loopback by default, requires Bearer auth, and returns errors as RFC 9457 `application/problem+json`.
+The API binds to loopback by default. The `serve` command requires explicit opt-in and a strong Bearer token for a non-loopback listener. All `/v1` endpoints require Bearer auth. Errors use RFC 9457 `application/problem+json`, and responses carry an `X-Request-ID` header.
+
+The process owns job records and an ordered event buffer for each job. Each job runs in an `asyncio.Task` and writes its draft to a job-scoped SQLite workspace. Shutdown cancels active tasks and waits for them to exit. The filesystem retains workspaces, staging directories and releases across server restarts. The in-memory job registry and event buffers reset.
+
+The composition root restricts HTTP source paths to the configured source root. Source ingestion and verification run in worker threads. Publication follows a current passing verification and commits atomically before the worker reports completion.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -106,4 +110,4 @@ The API binds to loopback by default, requires Bearer auth, and returns errors a
 
 Tests set `pydantic_ai.models.ALLOW_MODEL_REQUESTS = False` before collection. Use `TestModel` or `FunctionModel` for model-dependent behavior. Local and CI verification spend USD 0.00 on external API and GPU calls.
 
-The foundation tests enforce AST import allowlists and public repository hygiene. When the compiler lands, a Contract A consumer test under `tests/` must open the staged release using the pinned `ai-tutor-core` consumer. That compatibility check is a release gate and stays outside the runtime package.
+Tests enforce AST import allowlists and public repository hygiene. The offline HTTP acceptance test submits a multi-file course, runs the production composition with a `FunctionModel`, publishes a release and opens it with the pinned `ai-tutor-core` reader and grader. The consumer dependency stays outside the runtime package.

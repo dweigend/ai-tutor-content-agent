@@ -4,7 +4,8 @@ import fcntl
 import json
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, nullcontext
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from ._rules import canonical_rule_payload
 from .contracts import (
     PublishedRelease,
     PublishError,
+    ReleaseIntegrityError,
     ReleaseManifest,
     VerificationFailedError,
     VerificationReport,
@@ -207,9 +209,15 @@ def _write_bundle(
     return verified
 
 
-def _install_stage(staged: Path, destination: Path, manifest: ReleaseManifest) -> None:
+def _install_stage(
+    staged: Path,
+    destination: Path,
+    manifest: ReleaseManifest,
+    commit_guard: Callable[[], AbstractContextManager[None]],
+) -> None:
     try:
-        os.rename(staged, destination)
+        with commit_guard():
+            os.rename(staged, destination)
         return
     except OSError:
         if not _exists(destination):
@@ -221,15 +229,18 @@ def _install_stage(staged: Path, destination: Path, manifest: ReleaseManifest) -
     if existing == manifest:
         return
     displaced = staged.parent / "damaged"
-    os.rename(destination, displaced)
-    try:
-        os.rename(staged, destination)
-    except OSError:
-        os.rename(displaced, destination)
-        raise
+    with commit_guard():
+        os.rename(destination, displaced)
+        try:
+            os.rename(staged, destination)
+        except OSError:
+            os.rename(displaced, destination)
+            raise
 
 
-def _publish_directory(staged: Path, destination: Path) -> None:
+def _publish_directory(
+    staged: Path, destination: Path, commit_guard: Callable[[], AbstractContextManager[None]]
+) -> None:
     name_hash = sha256(os.fsencode(destination.name)).hexdigest()
     lock = destination.parent / f".publish-{name_hash}.lock"
     # Keep the inode stable so every cooperating publisher locks the same file.
@@ -243,7 +254,8 @@ def _publish_directory(staged: Path, destination: Path) -> None:
             raise PublishError("Release directory already exists")
         with (staged / "manifest.json").open("r+b") as manifest:
             os.fsync(manifest.fileno())
-        os.rename(staged, destination)
+        with commit_guard():
+            os.rename(staged, destination)
     finally:
         os.close(fd)
 
@@ -252,7 +264,13 @@ class ContractABundleCompiler:
     """Convert a verified workspace snapshot into an immutable Contract A bundle."""
 
     def verify_and_stage(
-        self, snapshot: WorkspaceSnapshot, *, stage_root: Path, revision: str, release_revision: str
+        self,
+        snapshot: WorkspaceSnapshot,
+        *,
+        stage_root: Path,
+        revision: str,
+        release_revision: str,
+        commit_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> VerificationReport:
         """Return a report and stage the release only when the verification gate passes."""
         if not all(
@@ -290,14 +308,20 @@ class ContractABundleCompiler:
                 manifest = _write_bundle(staged, active, report)
                 verification_id = f"{verification_id}-{_manifest_fingerprint(manifest)}"
                 destination = stage_root / verification_id
-                _install_stage(staged, destination, manifest)
+                _install_stage(staged, destination, manifest, commit_guard)
         except (OSError, ValueError, sqlite3.Error) as error:
             raise VerificationFailedError(f"Could not stage release: {error}") from error
         return report.model_copy(
             update={"verification_id": verification_id, "staged_dir": str(destination)}
         )
 
-    def publish_staged(self, report: VerificationReport, *, release_dir: Path) -> PublishedRelease:
+    def publish_staged(
+        self,
+        report: VerificationReport,
+        *,
+        release_dir: Path,
+        commit_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> PublishedRelease:
         """Verify staged files and move the directory to a new release path.
 
         Cooperating publishers are serialized with `fcntl.flock`. The `os.rename`
@@ -323,7 +347,7 @@ class ContractABundleCompiler:
             release_dir.parent.mkdir(parents=True, exist_ok=True)
             if staged.stat().st_dev != release_dir.parent.stat().st_dev:
                 raise PublishError("Stage and release directories must be on the same filesystem")
-            _publish_directory(staged, release_dir)
+            _publish_directory(staged, release_dir, commit_guard)
         except (OSError, ValueError) as error:
             raise PublishError(f"Could not publish staged release: {error}") from error
         return PublishedRelease(
@@ -333,3 +357,16 @@ class ContractABundleCompiler:
             release_dir=str(release_dir.absolute()),
             manifest=manifest,
         )
+
+    def verify_published(self, release: PublishedRelease) -> None:
+        """Verify the current files against the originally published manifest."""
+        try:
+            manifest = _verify_files(Path(release.release_dir))
+        except (OSError, ValueError) as error:
+            raise ReleaseIntegrityError("Published bundle integrity check failed.") from error
+        if (
+            manifest != release.manifest
+            or manifest.course_id != release.course_id
+            or not release.verification_id.endswith(f"-{_manifest_fingerprint(manifest)}")
+        ):
+            raise ReleaseIntegrityError("Published bundle integrity check failed.")

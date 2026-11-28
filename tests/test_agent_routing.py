@@ -1,8 +1,10 @@
+import asyncio
 import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
 from stat import S_IMODE
+from threading import Event
 from typing import get_args
 
 import pytest
@@ -24,6 +26,7 @@ from ai_tutor_content_agent.agent.contracts import (
 from ai_tutor_content_agent.agent.routing import (
     AppOwnedCodexCredentialSource,
     ModelRouteFactory,
+    _ProviderCredentialSource,
     usage_limits_from_frozen,
 )
 
@@ -59,6 +62,39 @@ def test_credentials_round_trip_and_atomic_replacement(tmp_path: Path) -> None:
     assert store.load() == _credentials("two")
     assert S_IMODE(directory.stat().st_mode) == 0o700
     assert list(directory.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_provider_save_waits_for_credentials_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    resume = Event()
+    store = AppOwnedCodexCredentialSource(tmp_path)
+    save = store.save
+
+    def paused_save(credentials: OpenAICodexCredentials) -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert resume.wait(timeout=5)
+        save(credentials)
+
+    monkeypatch.setattr(store, "save", paused_save)
+    credentials = _credentials()
+    task = asyncio.create_task(_ProviderCredentialSource(store).save(credentials))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        assert store.load() is None
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert store.load() == credentials
+    assert S_IMODE((tmp_path / "credentials" / "openai_codex.json").stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("symlink", ["data_dir", "directory", "file", "dangling_file"])

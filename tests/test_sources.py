@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from hashlib import sha256
 from io import BytesIO
@@ -246,6 +247,55 @@ def test_rejects_traversal_and_symlink_paths(tmp_path: Path) -> None:
     link.symlink_to(directory, target_is_directory=True)
     with pytest.raises(SourceLoadError):
         loader.load(link)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_rejects_symlink_replacement_at_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: bool
+) -> None:
+    root = tmp_path / "course"
+    root.mkdir()
+    external = tmp_path / "outside"
+    if directory:
+        entry = root / "section"
+        entry.mkdir()
+        external.mkdir()
+        (external / "lesson.txt").write_text("Outside the course", encoding="utf-8")
+    else:
+        entry = root / "lesson.txt"
+        entry.write_text("Original course material", encoding="utf-8")
+        external.write_text("Outside the course", encoding="utf-8")
+    open_entry = os.open
+
+    def replace_then_open(
+        path: str | bytes | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == entry.name:
+            assert dir_fd is not None and flags & os.O_NOFOLLOW
+            entry.rename(root / ".original")
+            entry.symlink_to(external, target_is_directory=directory)
+        return open_entry(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", replace_then_open)
+    with pytest.raises(SourceLoadError):
+        LocalSourceLoader().load(root)
+    assert entry.is_symlink()
+
+
+def test_loading_does_not_reject_symlink_ancestors(tmp_path: Path) -> None:
+    course = tmp_path / "actual" / "course"
+    course.mkdir(parents=True)
+    (course / "lesson.txt").write_text("A paragraph", encoding="utf-8")
+    alias = tmp_path / "alias"
+    alias.symlink_to(course.parent, target_is_directory=True)
+
+    loader = LocalSourceLoader()
+    for path in (alias / "course", alias / "course" / "lesson.txt"):
+        assert loader.load(path).spans[0].text == "A paragraph"
 
 
 @pytest.mark.parametrize("duplicate_text", ["Repeated", "Different"])

@@ -3,7 +3,7 @@
 import asyncio
 import os
 import stat
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
@@ -32,6 +32,8 @@ from .contracts import (
     PaidFallbackForbiddenError,
     RouteResolutionError,
 )
+
+type ModelOverrides = Mapping[AgentRole, Model]
 
 _CREDENTIAL_FILE = "openai_codex.json"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -102,6 +104,16 @@ class AppOwnedCodexCredentialSource:
             account_id=data.account_id,
         )
 
+    def save_tokens(self, access_token: str, refresh_token: str, account_id: str) -> None:
+        """Store the supplied login credentials using the app's credential format."""
+        self.save(
+            OpenAICodexCredentials(
+                access_token=access_token,
+                refresh_token=refresh_token,
+                account_id=account_id,
+            )
+        )
+
     def save(self, credentials: OpenAICodexCredentials) -> None:
         """Atomically write credentials to a private file in the app directory."""
         try:
@@ -144,6 +156,20 @@ class AppOwnedCodexCredentialSource:
                 pass
 
 
+async def _run_credential_io[T](operation: Callable[[], T]) -> T:
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        settled = asyncio.gather(task, return_exceptions=True)
+        while not settled.done():
+            try:
+                await asyncio.shield(settled)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
 class _ProviderCredentialSource(OpenAICodexCredentialSource):
     """Adapt optional local lookup to the SDK's asynchronous refresh protocol."""
 
@@ -151,13 +177,13 @@ class _ProviderCredentialSource(OpenAICodexCredentialSource):
         self._store = store
 
     async def load(self) -> OpenAICodexCredentials:
-        credentials = await asyncio.to_thread(self._store.load)
+        credentials = await _run_credential_io(self._store.load)
         if credentials is None:
             raise CredentialStoreError("OpenAI Codex credentials not configured; run login")
         return credentials
 
     async def save(self, credentials: OpenAICodexCredentials) -> None:
-        await asyncio.to_thread(self._store.save, credentials)
+        await _run_credential_io(lambda: self._store.save(credentials))
 
 
 def _parse_route(route: str) -> tuple[str, str]:
@@ -212,7 +238,7 @@ class ModelRouteFactory:
         role: AgentRole,
         frozen: FrozenRouteMap,
         *,
-        override_models: Mapping[AgentRole, Model] | None = None,
+        override_models: ModelOverrides | None = None,
     ) -> tuple[Model, str]:
         """Return the model and route used for a role."""
         route = frozen.routes[role]

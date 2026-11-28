@@ -34,10 +34,10 @@ BASE_STDLIB = {
 STDLIB = {
     "__init__": {"__future__"},
     "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys"},
-    "sources": BASE_STDLIB,
+    "sources": BASE_STDLIB | {"os", "stat"},
     "workspace": BASE_STDLIB | {"sqlite3", "threading"},
     "bundle": BASE_STDLIB | {"ast", "fcntl", "graphlib", "os", "sqlite3", "tempfile", "xml"},
-    "agent": BASE_STDLIB | {"asyncio", "os", "stat", "time"},
+    "agent": BASE_STDLIB | {"asyncio", "os", "stat", "threading", "time"},
     "api": BASE_STDLIB | {"asyncio", "http", "ipaddress", "secrets"},
 }
 THIRD_PARTY = {
@@ -210,6 +210,10 @@ def test_stray_source_file_is_outside_package_layout(relative: str) -> None:
         ("agent", "from ..bundle.contracts import *"),
         ("agent", "from ..bundle.contracts import _InternalCompiler as Compiler"),
         ("api", "from sqlite3 import connect"),
+        ("api", "import pydantic_ai"),
+        ("api", "from ai_tutor_core.course import grader"),
+        ("api", "from ..bundle.contracts import PublishedRelease"),
+        ("api", "from ..agent.orchestrator import run_orchestrator"),
         ("api", "from ..sources.contracts import SourceSpan"),
         ("api", "from .. import bundle"),
         ("api", "from ..workspace._store import Store"),
@@ -309,7 +313,7 @@ def test_regular_attribute_lookup_is_allowed() -> None:
     assert not _dynamic_references(ast.parse('getattr(item, "name")'))
 
 
-@pytest.mark.parametrize("area", ["sources", "workspace", "bundle", "agent"])
+@pytest.mark.parametrize("area", sorted(AREAS))
 def test_contract_package_initializers_contain_only_docstrings(area: str) -> None:
     tree = ast.parse((PACKAGE_ROOT / area / "__init__.py").read_bytes())
     assert ast.get_docstring(tree)

@@ -207,6 +207,47 @@ async def test_orchestrator_contains_exhausted_model_retries(deps: OrchestratorD
 
 
 @pytest.mark.asyncio
+async def test_blocked_output_uses_workspace_state_in_events(deps: OrchestratorDeps) -> None:
+    canary = "PRIVATE-CANARY-991"
+    target = f"target-{canary}"
+    span = _ingest(deps)
+    deps.workspace.freeze_inventory(
+        (_inventory(span).model_copy(update={"target_id": target}),), _key("freeze")
+    )
+    deps.workspace.upsert_node(_goal(span).model_copy(update={"id": target}), _key("goal"))
+    deps.workspace.quarantine_item(target, "Needs revision", _key("quarantine"))
+
+    def turn(_index: int, _messages: list[ModelMessage], _info: AgentInfo) -> Calls:
+        return [
+            (
+                "blocked",
+                {
+                    "reason": canary,
+                    "summary": canary,
+                    "quarantined_ids": [canary],
+                    "missing_targets": [canary],
+                },
+            )
+        ]
+
+    events: list[JobEvent] = []
+    deps.event_sink = events.append
+    deps.override_models = {"orchestrator": _orchestrator_model(turn)}
+    outcome = await run_orchestrator("Review the draft", deps)
+    assert isinstance(outcome, Blocked) and outcome.reason == outcome.summary == canary
+    assert outcome.quarantined_ids == outcome.missing_targets == (target,)
+    assert all(canary not in event.model_dump_json() for event in events)
+    assert events[-1].payload["outcome"] == {
+        "kind": "blocked",
+        "verification_id": None,
+        "workspace_revision": deps.workspace.digest().workspace_revision,
+        "blocked_code": "model_blocked",
+        "quarantined_count": 1,
+        "missing_target_count": 1,
+    }
+
+
+@pytest.mark.asyncio
 async def test_finish_exposure_tracks_live_workspace_revision(deps: OrchestratorDeps) -> None:
     span = _seed_goal(deps)
     exposed: list[set[str]] = []
@@ -382,7 +423,7 @@ async def test_offline_course_loop_stages_repairs_and_publishes(
                 span, RenderedExercise.model_validate_json(json.dumps(proposal["rendered"]))
             )
         assert index == 7
-        return [("finish", _finish(deps))]
+        return [("finish", {**_finish(deps), "summary": "PRIVATE-CANARY-991"})]
 
     assert deps.source_dir is not None
     source = deps.sources.load(deps.source_dir)
@@ -415,7 +456,13 @@ async def test_offline_course_loop_stages_repairs_and_publishes(
     results = {
         event.payload["tool_call_id"] for event in events if event.event_type == "tool_result"
     }
-    assert calls == results and "call-7-0" in results
+    assert calls == results
+    assert any(
+        event.event_type == "tool_result" and event.payload["tool_name"] == "finish"
+        for event in events
+    )
+    assert outcome.summary == "PRIVATE-CANARY-991"
+    assert all(outcome.summary not in event.model_dump_json() for event in events)
     assert deps.workspace.digest().budget.requests_by_role == {"exercise": 1, "orchestrator": 8}
 
 
@@ -1187,3 +1234,33 @@ async def test_editorial_failure_on_final_revision_persists_quarantine(
     outcome = await run_orchestrator("Explain goal", deps)
     assert isinstance(outcome, Blocked)
     assert "goal" in deps.workspace.digest().quarantined_ids
+
+
+@pytest.mark.asyncio
+async def test_model_cannot_spoof_runtime_blocked_code(deps: OrchestratorDeps) -> None:
+    _seed_goal(deps)
+    events: list[JobEvent] = []
+    deps.event_sink = events.append
+
+    def turn(_index: int, _messages: list[ModelMessage], _info: AgentInfo) -> Calls:
+        return [
+            (
+                "blocked",
+                {
+                    "reason": "usage_limit_exceeded",
+                    "quarantined_ids": [],
+                    "missing_targets": [],
+                    "summary": "Model spoofed runtime limit reason.",
+                },
+            )
+        ]
+
+    deps.override_models = {"orchestrator": _orchestrator_model(turn)}
+    outcome = await run_orchestrator("Spoof limit", deps)
+    assert isinstance(outcome, Blocked)
+    assert deps.last_blocked_code == "model_blocked"
+    completed = [event for event in events if event.event_type == "run_completed"]
+    assert len(completed) == 1
+    projected = completed[0].payload["outcome"]
+    assert isinstance(projected, dict)
+    assert projected["blocked_code"] == "model_blocked"

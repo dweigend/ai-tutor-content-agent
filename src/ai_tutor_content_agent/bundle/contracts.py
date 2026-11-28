@@ -1,5 +1,7 @@
 """Contract A release records and the bundle compiler port."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -101,6 +103,10 @@ class PublishError(BundleError):
     """Report a failed publication."""
 
 
+class ReleaseIntegrityError(BundleError):
+    """Report inconsistent or unavailable published files."""
+
+
 class TemplateRendererPort(Protocol):
     """Render public prompts and their separate grading payloads."""
 
@@ -113,11 +119,23 @@ class BundleCompilerPort(Protocol):
     """Stage verified draft content and publish the staged directory."""
 
     def verify_and_stage(
-        self, snapshot: WorkspaceSnapshot, *, stage_root: Path, revision: str, release_revision: str
+        self,
+        snapshot: WorkspaceSnapshot,
+        *,
+        stage_root: Path,
+        revision: str,
+        release_revision: str,
+        commit_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> VerificationReport:
         """Verify and stage one workspace revision."""
         ...
 
-    def publish_staged(self, report: VerificationReport, *, release_dir: Path) -> PublishedRelease:
+    def publish_staged(
+        self,
+        report: VerificationReport,
+        *,
+        release_dir: Path,
+        commit_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> PublishedRelease:
         """Publish an intact staged bundle by renaming its directory."""
         ...
