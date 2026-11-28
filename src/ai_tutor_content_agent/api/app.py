@@ -97,7 +97,12 @@ def create_app(service: JobServicePort, *, bearer_token: str) -> FastAPI:
         responses={
             200: {
                 "description": "Ordered server-sent events",
-                "content": {"text/event-stream": {"schema": {"type": "string"}}},
+                "content": {
+                    "text/event-stream": {
+                        "schema": {"type": "string"},
+                        "x-event-schema": {"$ref": "#/components/schemas/JobEvent"},
+                    }
+                },
             },
             **_problems(400, 404),
         },
@@ -125,13 +130,29 @@ def create_app(service: JobServicePort, *, bearer_token: str) -> FastAPI:
         return await service.get_bundle(job_id)
 
     app.include_router(router)
+    _install_openapi_schema(app)
+    return app
+
+
+def _install_openapi_schema(app: FastAPI) -> None:
     base_openapi = app.openapi
 
     def openapi() -> dict[str, object]:
         schema = base_openapi()
-        components = schema.setdefault("components", {})
-        components.setdefault("schemas", {})["ProblemDetails"] = ProblemDetails.model_json_schema()
+        schemas = schema.setdefault("components", {}).setdefault("schemas", {})
+        schemas["ProblemDetails"] = ProblemDetails.model_json_schema()
+        event_schema = JobEvent.model_json_schema(ref_template="#/components/schemas/{model}")
+        schemas.update(event_schema.pop("$defs", {}))
+        schemas["JobEvent"] = event_schema
+        for path, operations in schema["paths"].items():
+            if path == "/v1" or path.startswith("/v1/"):
+                for operation in operations.values():
+                    for response in operation["responses"].values():
+                        response.setdefault("headers", {})["X-Request-ID"] = {
+                            "description": "Server-generated request identifier",
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
         return schema
 
     app.openapi = openapi
-    return app

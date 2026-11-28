@@ -683,6 +683,13 @@ def test_ensure_private_dir_creates_0700_and_rejects_loose_mode(tmp_path: Path) 
     assert (data_dir.stat().st_mode & 0o777) == 0o700
     assert (ws.stat().st_mode & 0o777) == 0o700
 
+    ws.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError, match="owner-only"):
+            _ensure_private_dir(ws)
+    finally:
+        ws.chmod(0o700)
+
     ws.chmod(0o755)
     with pytest.raises(PermissionError, match="0700"):
         _ensure_private_dir(ws)

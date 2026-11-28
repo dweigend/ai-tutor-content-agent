@@ -1392,3 +1392,39 @@ def test_verify_published_uses_nofollow_regular_descriptors(
 
     with pytest.raises(ReleaseIntegrityError):
         compiler.verify_published(target)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs.")
+def test_verify_published_rejects_fifo_without_blocking(
+    snapshot: WorkspaceSnapshot, tmp_path: Path
+) -> None:
+    compiler = ContractABundleCompiler()
+    release = compiler.publish_staged(
+        _stage(snapshot, tmp_path / "stage"), release_dir=tmp_path / "release"
+    )
+    public = Path(release.release_dir) / "public.sqlite"
+    public.unlink()
+    os.mkfifo(public)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from ai_tutor_content_agent.bundle.compiler import ContractABundleCompiler
+from ai_tutor_content_agent.bundle.contracts import PublishedRelease, ReleaseIntegrityError
+
+try:
+    ContractABundleCompiler().verify_published(PublishedRelease.model_validate_json(sys.stdin.read()))
+except ReleaseIntegrityError:
+    pass
+else:
+    raise AssertionError("The release contains a FIFO.")
+""",
+        ],
+        input=release.model_dump_json(),
+        text=True,
+        timeout=5,
+        check=True,
+    )

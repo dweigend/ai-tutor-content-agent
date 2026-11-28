@@ -1,6 +1,6 @@
 # Agent Instructions · ai-tutor-content-agent
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing runtime boundaries or release contracts.
+Read [docs/concepts/architecture.md](docs/concepts/architecture.md) before changing runtime boundaries or release contracts.
 
 ## Core Principles
 
@@ -18,7 +18,7 @@ Develop on `main` in small, verified checkpoint commits. Never force-push or rew
 - The orchestrator owns goals, contracts, sequencing, acceptance checks, and checkpoint commits. Delegate bounded implementation packages to builders.
 - Default reasoning is `medium`, with a ceiling of `high`. Use `gpt-6.2-sol` for implementation.
 - Run an independent multi-provider Council at milestones, with at most two rounds. Builders cannot review their own work.
-- Run adversarial `gpt-6.2-astra` audits at `high` for core milestones. Periodically check the live code against [ARCHITECTURE.md](ARCHITECTURE.md) for boundary drift and unnecessary complexity.
+- Run adversarial `gpt-6.2-astra` audits at `high` for core milestones. Periodically check the live code against [docs/concepts/architecture.md](docs/concepts/architecture.md) for boundary drift and unnecessary complexity.
 
 ## Code & Verification Standards
 
@@ -28,11 +28,15 @@ Run all mandatory local checks (prefix each command with `heavy-slot` on a share
 
 ```sh
 uv sync --locked
-uv run ruff format --check src tests
-uv run ruff check src tests
-uv run ty check src tests
+uv run ruff format --check src tests docs/examples
+uv run ruff check src tests docs/examples
+uv run ty check src tests docs/examples
 uv run pytest -q
+uv run mkdocs build --strict
 uv build
 ```
 
 The suite enforces public repository hygiene in `tests/test_repo_hygiene.py`.
+
+When the HTTP or Python API changes, regenerate its baseline with `uv run ai-tutor-content-agent export-openapi` or
+`uv run ai-tutor-content-agent export-griffe`, respectively.

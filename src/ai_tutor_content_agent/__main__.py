@@ -8,7 +8,9 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
+from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import get_args
 from uuid import uuid4
 
@@ -113,7 +115,7 @@ def _ensure_private_subdir(root_fd: int, root_path: Path, name: str) -> Path:
         if created:
             os.fchmod(fd, 0o700)
         info = os.fstat(fd)
-        if info.st_uid != os.getuid() or (info.st_mode & 0o077) != 0:
+        if info.st_uid != os.getuid() or (info.st_mode & 0o7777) != 0o700:
             raise PermissionError("Private runtime directory must be owner-only (0700)")
     finally:
         os.close(fd)
@@ -310,6 +312,12 @@ def _parser() -> argparse.ArgumentParser:
 
     probe = commands.add_parser("probe", parents=[common], help="Check model routes offline.")
     probe.add_argument("--profile", default=default_profile)
+    for command, filename in (
+        ("export-openapi", "openapi-v1.json"),
+        ("export-griffe", "griffe-baseline.json"),
+    ):
+        export = commands.add_parser(command, help=f"Write {filename}.")
+        export.add_argument("--output", type=Path, default=Path("contracts") / filename)
     return parser
 
 
@@ -437,6 +445,55 @@ async def _run(args: argparse.Namespace) -> int:
         await service.shutdown()
 
 
+def _canonical_json(data: object) -> str:
+    return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _export_openapi() -> str:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        service = build_runtime(root / "data", source_root=root)
+        app = create_app(service, bearer_token=uuid4().hex)
+        return _canonical_json(app.openapi())
+
+
+def _export_griffe() -> str:
+    try:
+        from griffe import dump
+    except ImportError as error:
+        raise SystemExit("Install the docs dependency group to export Griffe.") from error
+
+    source = Path(__file__).resolve().parent.parent
+    output = StringIO()
+    if dump(
+        ["ai_tutor_content_agent"], output=output, search_paths=[source], allow_inspection=False
+    ):
+        raise SystemExit("Griffe could not export ai_tutor_content_agent.")
+
+    def portable_path(filepath: str) -> str:
+        path = Path(filepath)
+        return (path.relative_to(source) if path.is_absolute() else path).as_posix()
+
+    def portable_node(node: dict[str, object]) -> dict[str, object]:
+        filepath = node.get("filepath")
+        if isinstance(filepath, str):
+            node["filepath"] = portable_path(filepath)
+        elif isinstance(filepath, list):
+            node["filepath"] = [portable_path(path) for path in filepath]
+        node.pop("git_info", None)
+        if node.get("kind") == "type alias":
+            node.setdefault("type_parameters", [])
+        return node
+
+    return _canonical_json(json.loads(output.getvalue(), object_hook=portable_node))
+
+
+def _write_export(output: Path, contents: str) -> int:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(contents, encoding="utf-8", newline="\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the requested command and return its process exit status."""
     args = _parser().parse_args(argv)
@@ -447,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
             return _login(args)
         case "probe":
             return _probe(args)
+        case "export-openapi":
+            return _write_export(args.output, _export_openapi())
+        case "export-griffe":
+            return _write_export(args.output, _export_griffe())
         case _:
             return asyncio.run(_run(args))
 

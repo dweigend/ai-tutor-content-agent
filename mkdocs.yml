@@ -1,0 +1,36 @@
+site_name: AI Tutor Content Agent
+exclude_docs: |
+  README.md
+  **/__pycache__/**
+  **/*.py[cod]
+theme:
+  name: material
+markdown_extensions:
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - Concepts:
+      - Architecture: concepts/architecture.md
+  - Guides:
+      - Operations and contracts: guides/operations-and-contracts.md
+  - Reference:
+      - Python API: reference/python-api.md
+      - HTTP API: reference/http-api.md
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            inherited_members: true
+            show_if_no_docstring: true
+            show_root_heading: true
+            show_source: false
+            show_submodules: false

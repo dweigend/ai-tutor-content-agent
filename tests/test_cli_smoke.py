@@ -36,7 +36,9 @@ def test_package_version() -> None:
     assert __version__ == "0.1.0"
 
 
-@pytest.mark.parametrize("argv", [[], ["serve"], ["run"], ["login"], ["probe"]])
+@pytest.mark.parametrize(
+    "argv", [[], ["serve"], ["run"], ["login"], ["probe"], ["export-openapi"], ["export-griffe"]]
+)
 def test_cli_help(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as result:
         main([*argv, "--help"])
@@ -240,3 +242,16 @@ def test_run_loads_a_relative_source_root(
     record = json.loads(capsys.readouterr().out)
     assert record["status"] == "blocked"
     assert record["workspace_revision"] == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "filename"),
+    [("export-openapi", "openapi-v1.json"), ("export-griffe", "griffe-baseline.json")],
+)
+def test_cli_exports_with_default_output(
+    command: str, filename: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main([command]) == 0
+    assert isinstance(json.loads((tmp_path / "contracts" / filename).read_bytes()), dict)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["contracts"]

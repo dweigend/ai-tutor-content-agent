@@ -46,15 +46,29 @@ def _repository_paths() -> list[Path]:
     return sorted({ROOT / os.fsdecode(name) for name in files.split(b"\0") if name})
 
 
-def _text_contents(path: Path) -> str:
+def _decode_text(raw: bytes) -> tuple[str, ...]:
+    utf8 = raw.decode("utf-8", errors="replace")
+    if b"\0" not in raw:
+        return (utf8,)
+    candidates = [utf8, raw.replace(b"\0", b"").decode("utf-8", errors="replace")]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        candidates.append(raw.decode("utf-16", errors="replace"))
+    else:
+        candidates.extend(
+            (
+                raw.decode("utf-16-le", errors="replace"),
+                raw.decode("utf-16-be", errors="replace"),
+            )
+        )
+    return tuple(dict.fromkeys(candidates))
+
+
+def _text_contents(path: Path) -> tuple[str, ...]:
     if path.is_symlink():
-        return os.readlink(path)
+        return (os.readlink(path),)
     if not path.is_file():
-        return ""
-    raw = path.read_bytes()
-    if b"\0" in raw:
-        return ""
-    return raw.decode("utf-8", errors="replace")
+        return ()
+    return _decode_text(path.read_bytes())
 
 
 def _text_violations(
@@ -97,11 +111,11 @@ def test_public_repository_hygiene() -> None:
         if filename_matches:
             violations.extend(f"{label} in a repository path" for label in filename_matches)
             continue
-        text = _text_contents(path)
-        matches = _text_violations(text)
-        if relative == Path(".env.example"):
-            matches.extend(_env_example_violations(text))
-        violations.extend(f"{relative}:{line}: {label}" for line, label in matches)
+        for text in _text_contents(path):
+            matches = _text_violations(text)
+            if relative == Path(".env.example"):
+                matches.extend(_env_example_violations(text))
+            violations.extend(f"{relative}:{line}: {label}" for line, label in matches)
     assert not violations, "\n".join(violations)
 
 
@@ -120,30 +134,34 @@ def test_commit_history_hygiene() -> None:
     assert not violations, "\n".join(violations)
 
 
-def _git_objects() -> dict[str, set[str]]:
-    listing = subprocess.check_output(
-        ["git", "rev-list", "--objects", "--all"], cwd=ROOT, text=True
-    )
-    objects: dict[str, set[str]] = {}
-    for line in listing.splitlines():
-        oid, _, rel_path = line.partition(" ")
-        if oid:
-            objects.setdefault(oid, set())
-            if rel_path:
-                objects[oid].add(rel_path)
-    return objects
+def _git_blob_paths(root: Path, *, env: dict[str, str] | None = None) -> dict[str, set[str]]:
+    commits = subprocess.check_output(["git", "rev-list", "--all"], cwd=root, env=env, text=True)
+    paths: dict[str, set[str]] = {}
+    for commit in commits.splitlines():
+        tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", commit], cwd=root, env=env)
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            header, path = entry.split(b"\t", 1)
+            _, kind, oid = header.split()
+            if kind == b"blob":
+                paths.setdefault(oid.decode("ascii"), set()).add(os.fsdecode(path))
+    return paths
 
 
-def _iter_git_blobs(oids: list[str]) -> list[tuple[str, bytes]]:
+def _iter_git_blobs(
+    root: Path, oids: list[str], *, env: dict[str, str] | None = None
+) -> list[tuple[str, str]]:
     proc = subprocess.run(
         ["git", "cat-file", "--batch"],
         input=("".join(f"{oid}\n" for oid in oids)).encode("ascii"),
         capture_output=True,
         check=True,
-        cwd=ROOT,
+        cwd=root,
+        env=env,
     )
     stream = proc.stdout
-    blobs: list[tuple[str, bytes]] = []
+    blobs: list[tuple[str, str]] = []
     pos = 0
     total = len(stream)
     while pos < total:
@@ -153,28 +171,88 @@ def _iter_git_blobs(oids: list[str]) -> list[tuple[str, bytes]]:
         size = int(size_text)
         payload = stream[pos : pos + size]
         pos += size + 1
-        if kind == "blob" and b"\0" not in payload:
-            blobs.append((oid, payload))
+        if kind == "blob":
+            blobs.extend((oid, text) for text in _decode_text(payload))
     return blobs
+
+
+def _git_blob_violations(root: Path, *, env: dict[str, str] | None = None) -> list[str]:
+    objects = _git_blob_paths(root, env=env)
+    violations = [
+        f"blob {oid[:12]} path: {label}"
+        for oid, paths in sorted(objects.items())
+        for rel_path in sorted(paths)
+        for _, label in _text_violations(rel_path)
+    ]
+    for oid, text in _iter_git_blobs(root, sorted(objects), env=env):
+        matches = _text_violations(text)
+        if ".env.example" in objects[oid]:
+            matches.extend(_env_example_violations(text))
+        violations.extend(f"blob {oid[:12]}:{line_no}: {label}" for line_no, label in matches)
+    return list(dict.fromkeys(violations))
 
 
 def test_git_blob_history_hygiene() -> None:
     if not (ROOT / ".git").exists():
         return
-    objects = _git_objects()
-    violations = [
-        f"object {oid[:12]} path: {label}"
-        for oid, paths in sorted(objects.items())
-        for rel_path in sorted(paths)
-        for _, label in _text_violations(rel_path)
-    ]
-    for oid, payload in _iter_git_blobs(sorted(objects)):
-        text = payload.decode("utf-8", errors="replace")
-        matches = _text_violations(text)
-        if ".env.example" in objects.get(oid, set()):
-            matches.extend(_env_example_violations(text))
-        violations.extend(f"blob {oid[:12]}:{line_no}: {label}" for line_no, label in matches)
+    violations = _git_blob_violations(ROOT)
     assert not violations, "\n".join(violations)
+
+
+def test_nul_byte_does_not_hide_text_violations(tmp_path: Path) -> None:
+    path = tmp_path / "payload"
+    path.write_bytes(b"\0\xff /" + b"home/sample-user")
+    assert list(
+        dict.fromkeys(match for text in _text_contents(path) for match in _text_violations(text))
+    ) == [(1, "local home path")]
+
+
+@pytest.mark.parametrize(
+    ("codec", "bom"),
+    [
+        ("utf-16-le", b""),
+        ("utf-16-be", b""),
+        ("utf-16-le", b"\xff\xfe"),
+        ("utf-16-be", b"\xfe\xff"),
+    ],
+)
+def test_utf16_does_not_hide_text_violations(tmp_path: Path, codec: str, bom: bytes) -> None:
+    path = tmp_path / "payload"
+    path.write_bytes(bom + ("path = /" + "home/sample-user").encode(codec))
+    assert list(
+        dict.fromkeys(match for text in _text_contents(path) for match in _text_violations(text))
+    ) == [(1, "local home path")]
+
+
+@pytest.mark.parametrize("codec", [None, "utf-16-le", "utf-16-be"])
+def test_git_history_scans_shared_blob_at_every_path(tmp_path: Path, codec: str | None) -> None:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Example")
+    git("config", "user.email", "demo@example.com")
+    git("config", "commit.gpgsign", "false")
+    fixture = "SAMPLE_TOKEN=fixture /" + "home/sample-user"
+    payload = fixture.encode(codec) if codec else b"\0\xff " + fixture.encode()
+    (tmp_path / "ordinary").write_bytes(payload)
+    git("add", "ordinary")
+    git("commit", "-qm", "Add ordinary fixture")
+    (tmp_path / ".env.example").write_bytes(payload)
+    git("add", "-f", ".env.example")
+    git("commit", "-qm", "Use the same fixture as an env example")
+    git("rm", ".env.example")
+    git("commit", "-qm", "Remove the env example")
+
+    oid = git("rev-parse", "HEAD:ordinary")
+    assert _git_blob_paths(tmp_path, env=env) == {oid: {"ordinary", ".env.example"}}
+    assert _git_blob_violations(tmp_path, env=env) == [
+        f"blob {oid[:12]}:1: local home path",
+        f"blob {oid[:12]}:1: non-empty secret value in .env.example",
+    ]
 
 
 CO_AUTHOR = "Co-Authored" + "-By:"
@@ -242,6 +320,12 @@ def test_hashed_blocked_term_detection() -> None:
 )
 def test_text_violations_are_detected(text: str, label: str) -> None:
     assert (1, label) in _text_violations(text)
+
+
+def test_utf32_and_nul_padded_payloads_are_detected() -> None:
+    payload = ("path = /" + "home/sample-user").encode("utf-32-le")
+    matches = [label for text in _decode_text(payload) for _, label in _text_violations(text)]
+    assert "local home path" in matches
 
 
 def test_env_example_allows_empty_credentials_and_non_secret_defaults() -> None:

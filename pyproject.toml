@@ -33,11 +33,13 @@ dev = [
   "ty",
 ]
 
+docs = ["mkdocs-material", "mkdocstrings[python]", "griffe"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/ai_tutor_content_agent"]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "docs"]
 
 [tool.ruff]
 line-length = 100

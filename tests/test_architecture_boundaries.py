@@ -33,7 +33,7 @@ BASE_STDLIB = {
 }
 STDLIB = {
     "__init__": {"__future__"},
-    "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys"},
+    "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys", "tempfile"},
     "sources": BASE_STDLIB | {"os", "stat"},
     "workspace": BASE_STDLIB | {"sqlite3", "threading"},
     "bundle": BASE_STDLIB
@@ -43,7 +43,7 @@ STDLIB = {
 }
 THIRD_PARTY = {
     "__init__": set(),
-    "__main__": {"uvicorn"},
+    "__main__": {"griffe", "uvicorn"},
     "sources": {"pydantic", "pypdf", "yaml"},
     "workspace": {"pydantic"},
     "bundle": {"pydantic"},
@@ -52,7 +52,7 @@ THIRD_PARTY = {
 }
 AREAS = {"sources", "workspace", "bundle", "agent", "api"}
 INTERNAL = {
-    "__init__": set(),
+    "__init__": {"sources", "workspace", "bundle", "agent"},
     "__main__": AREAS,
     "sources": set(),
     "workspace": {"sources"},
@@ -145,6 +145,12 @@ def test_package_layout_and_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_package_exports_are_sorted_and_unique() -> None:
+    from ai_tutor_content_agent import __all__
+
+    assert __all__ == sorted(set(__all__))
+
+
 def _dynamic_reference(node: ast.AST) -> tuple[int, str] | None:
     match node:
         case ast.Name(id=name) | ast.Attribute(attr=name) if name in DYNAMIC_EXECUTION:
@@ -188,6 +194,14 @@ def test_stray_source_file_is_outside_package_layout(relative: str) -> None:
 @pytest.mark.parametrize(
     ("area", "statement"),
     [
+        ("__init__", "from .sources.loader import LocalSourceLoader"),
+        ("__init__", "from .workspace import contracts"),
+        ("__init__", "from .bundle.contracts import *"),
+        ("__init__", "from .agent.contracts import _AgentModel"),
+        ("__init__", "from .api.contracts import JobService"),
+        ("__init__", "import fastapi"),
+        ("__init__", "import pydantic"),
+        ("__init__", "import sqlite3"),
         ("sources", "from .. import workspace"),
         ("sources", "import ai_tutor_content_agent.bundle"),
         ("sources", "import fastapi"),
@@ -226,7 +240,8 @@ def test_stray_source_file_is_outside_package_layout(relative: str) -> None:
     ],
 )
 def test_forbidden_import_examples(area: str, statement: str) -> None:
-    assert _forbidden_imports(ast.parse(statement), area, f"{PACKAGE}.{area}")
+    package = f"{PACKAGE}.{area}" if area in AREAS else PACKAGE
+    assert _forbidden_imports(ast.parse(statement), area, package)
 
 
 @pytest.mark.parametrize("area", sorted(INTERNAL.keys() - {"agent"}))
@@ -249,6 +264,9 @@ def test_only_agent_may_import_pydantic_ai(area: str) -> None:
         ("agent", "from ..bundle.contracts import BundleCompilerPort"),
         ("api", "from ai_tutor_content_agent.workspace.contracts import WorkspacePort"),
         ("api", "from ..agent.contracts import JobService"),
+        ("__init__", "from .sources.contracts import SourceSpan"),
+        ("__main__", "from griffe import dump"),
+        ("__main__", "from tempfile import TemporaryDirectory"),
         ("__main__", "from . import __version__"),
         ("__main__", "from __future__ import annotations"),
         ("__main__", "from .sources.loader import load_sources"),

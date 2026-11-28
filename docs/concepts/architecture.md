@@ -1,6 +1,6 @@
 # AI Tutor Content Agent · Architecture
 
-The content agent prepares course material from local sources and publishes an immutable Contract A v1 release for the read-only consumer in `ai-tutor-core`. This document defines the target runtime architecture and module boundaries.
+The content agent prepares course material from local sources and publishes an immutable Contract A v1 release for the read-only consumer in `ai-tutor-core`. This document defines the runtime architecture and module boundaries.
 
 ## System Boundary
 
@@ -18,10 +18,11 @@ The orchestrator reads the workspace state and chooses which tools to call next.
 
 ## Runtime Modules
 
-Arrows show permitted imports from the caller to the dependency. Each area owns its implementation. Across runtime areas, import only named public symbols from the dependency's `ai_tutor_content_agent.<area>.contracts` module. Package-level imports, wildcard imports, and imports of names starting with `_` are forbidden across those boundaries. Only `__main__.py` imports concrete implementations across areas to wire services at startup.
+Arrows show permitted imports from the caller to the dependency. Each area owns its implementation. Across runtime areas, import only named public symbols from the dependency's `ai_tutor_content_agent.<area>.contracts` module. Package-level imports, wildcard imports, and imports of names starting with `_` are forbidden across those boundaries. Only `__main__.py` imports concrete implementations across areas to wire services at startup. The root package exports contracts for consumers. Runtime areas import directly from the contract modules.
 
 ```mermaid
 flowchart TD
+    PUBLIC["__init__"] --> SRC["sources"] & WS["workspace"] & BUNDLE["bundle"] & AGENT["agent"]
     MAIN["__main__"] --> SRC["sources"] & WS["workspace"] & BUNDLE["bundle"] & AGENT["agent"] & API["api"]
     API --> WS & AGENT
     AGENT --> SRC & WS & BUNDLE
@@ -36,7 +37,8 @@ flowchart TD
 | `bundle` | Compile and deterministically verify Contract A v1. | `sources.contracts`, `workspace.contracts`. Runtime imports of `pydantic_ai`, `ai_tutor_core`, and FastAPI are forbidden. |
 | `agent` | Run the orchestrator, delegate specialist work, and route model requests. This area alone imports `pydantic_ai`. | `sources.contracts`, `workspace.contracts`, `bundle.contracts` |
 | `api` | Adapt the job service to FastAPI and run jobs in process with `asyncio.Task`. | `workspace.contracts`, `agent.contracts`. No direct SQLite or model SDK access. |
-| `__main__` | Compose concrete services for `serve`, `run`, `login`, and `probe`. | All five areas, including concrete modules and factories. |
+| `__init__` | Re-export public types and ports listed in `__all__`. | Named public symbols from `sources.contracts`, `workspace.contracts`, `bundle.contracts` and `agent.contracts`. |
+| `__main__` | Compose services for `serve`, `run`, `login` and `probe`. Generate baselines with `export-openapi` and `export-griffe`. | All five areas, including concrete modules and factories. |
 
 ## Contract A v1
 
@@ -69,7 +71,7 @@ Every check uses `rule_version = 1`. In each JSON `rule_payload`, `task_id` is t
 
 An open payload is `{"task_id": "<exercise_id>"}` with an optional `aspect_id`. It carries no grading fields. The grader returns `unverifiable_or_alternative` and preserves task attribution.
 
-The verifier checks DAG acyclicity, source-span grounding, the restricted template and expression calculator, and spoilers. It raises an `inventory_source_root` finding if the current source root differs from the one pinned by the inventory. Public reads use only `public.sqlite`. The compiler stages a verified revision under `stage/<verification_id>/`. Publication atomically renames that directory on the same filesystem without rebuilding it.
+The verifier checks DAG acyclicity, source-span grounding, the restricted template and expression calculator, and spoilers. It raises an `inventory_source_root` finding if the current source root differs from the one pinned by the inventory. Public reads use only `public.sqlite`. The compiler stages a verified revision under `stage/<job_id>/<verification_id>/`. Publication atomically renames that directory on the same filesystem without rebuilding it.
 
 ## Orchestrator
 
@@ -111,3 +113,8 @@ The composition root restricts HTTP source paths to the configured source root. 
 Tests set `pydantic_ai.models.ALLOW_MODEL_REQUESTS = False` before collection. Use `TestModel` or `FunctionModel` for model-dependent behavior. Local and CI verification spend USD 0.00 on external API and GPU calls.
 
 Tests enforce AST import allowlists and public repository hygiene. The offline HTTP acceptance test submits a multi-file course, runs the production composition with a `FunctionModel`, publishes a release and opens it with the pinned `ai-tutor-core` reader and grader. The consumer dependency stays outside the runtime package.
+
+The [reference pages](../reference/python-api.md) describe the Python and HTTP surfaces. The
+repository's `contracts/` directory holds generated snapshots for exact export and
+compatibility checks. The `docs/` directory contains the MkDocs site and the quickstart
+examples verified by the test suite.

@@ -1,67 +1,74 @@
-# ai-tutor-content-agent
+# AI Tutor Content Agent
 
-Prepare courses from local Markdown, TXT, YAML and WebVTT sources. The content agent verifies the draft before publishing an immutable Contract A v1 release. The release format is tested against the read-only consumer in `ai-tutor-core` at commit `0235b0a`.
+Prepare course material from local sources and publish verified, immutable
+course releases for AI Tutor. The agent works from a persistent SQLite draft and
+publishes only after a deterministic verification gate passes.
+
+## How the repositories fit together
+
+```mermaid
+flowchart LR
+    SOURCES["Local course sources"] --> CONTENT["ai-tutor-content-agent"]
+    CONTENT -->|"Contract A v1 release"| CORE["ai-tutor-core"]
+    CORE <-->|"Tutoring HTTP and SSE"| APP["ai-tutor-app"]
+```
+
+- [AI Tutor Core](https://github.com/dweigend/ai-tutor-core) reads releases and runs tutoring sessions.
+- [AI Tutor App](https://github.com/dweigend/ai-tutor-app) drives tutoring sessions over the core API.
+- [AI Tutor Bench](https://github.com/dweigend/ai-tutor-bench) contains the evaluation tooling.
+
+## Five runtime modules
+
+| Module | Responsibility |
+| --- | --- |
+| [`sources`](src/ai_tutor_content_agent/README.md) | Read local course files and normalize them to hash-pinned source spans. |
+| [`workspace`](src/ai_tutor_content_agent/README.md) | Persist drafts, coverage targets and the operation log in SQLite. |
+| [`bundle`](src/ai_tutor_content_agent/README.md) | Verify drafts and publish Contract A v1 releases. |
+| [`agent`](src/ai_tutor_content_agent/README.md) | Route model calls and run the workspace-driven tool loop and specialists. |
+| [`api`](src/ai_tutor_content_agent/README.md) | Expose job submission, status, cancellation and SSE over authenticated HTTP. |
 
 ## Quickstart
 
-Install with Python 3.12+ and `uv`. Use `uv sync --locked --extra pdf` if your sources include PDFs.
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/). For the default
+Codex profile, set the credential variables described in the
+[quickstart](docs/quickstart.md). Place the input files in `./course`.
 
 ```sh
-uv sync --locked
-```
-
-Store app-owned Codex credentials and check the default model profile. Set `CONTENT_AGENT_CODEX_ACCESS_TOKEN`, `CONTENT_AGENT_CODEX_REFRESH_TOKEN`, and `CONTENT_AGENT_CODEX_ACCOUNT_ID` in your environment before running `login`. You can also pass a JSON object with `access_token`, `refresh_token`, and `account_id` on stdin with `login --from-stdin`.
-
-```sh
+uv sync
 uv run ai-tutor-content-agent login
 uv run ai-tutor-content-agent probe
-```
-
-The credential file is private to your user. `probe` checks route configuration and credential presence for all nine roles offline. The `openai-api` and `openrouter` profiles use `OPENAI_API_KEY` and `OPENROUTER_API_KEY`, respectively. Set `CONTENT_AGENT_ALLOW_PAID_FALLBACK=true` to let `codex-default` fall back to the OpenAI API when Codex credentials are missing.
-
-Put your course sources in `courses/arithmetic`. Run one job and publish its verified result.
-
-```sh
-uv run ai-tutor-content-agent run \
-  --course-id arithmetic --source-dir courses/arithmetic \
+uv run ai-tutor-content-agent run --course-id arithmetic --source-dir ./course \
   --revision draft-1 --release-revision release-1 --publish
 ```
 
-The command prints the job result as JSON and exits 0 on completion or 1 if the job is blocked or fails. The default release directory is `data/releases/arithmetic/release-1`. Use `--release-dir` to choose another destination on the same filesystem. Omit `--publish` to stop after verification and staging.
-
-## HTTP API
-
-Generate a Bearer token and start the server on the default loopback address, `127.0.0.1:8000`.
+Set `CONTENT_AGENT_BEARER_TOKEN` to use the HTTP service.
 
 ```sh
-export CONTENT_AGENT_BEARER_TOKEN="$(uv run python -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')"
-uv run ai-tutor-content-agent serve --source-root courses
+uv run ai-tutor-content-agent serve --source-root ./course
 ```
 
-All `/v1` requests require `Authorization: Bearer <token>`. For HTTP jobs, `source_dir` is relative to the server's source root or an absolute path within it. The root defaults to the working directory. The interactive reference is at `/docs`, and the schema is at `/openapi.json`.
+Open [Swagger UI](http://127.0.0.1:8000/docs), [ReDoc](http://127.0.0.1:8000/redoc)
+or [OpenAPI JSON](http://127.0.0.1:8000/openapi.json) on the default loopback listener.
+The [Python examples](docs/quickstart.md#run-and-publish-an-offline-python-job) use
+an offline model and run without credentials.
 
-| Endpoint | Result |
-| --- | --- |
-| `GET /v1/profiles` | List configured routes and usage limits. |
-| `POST /v1/jobs` | Queue a job and return 202 with its ID. Send `course_id`, `source_dir`, `revision`, and `release_revision`, plus optional `profile`, `publish`, and an `Idempotency-Key` header for safe retries. |
-| `GET /v1/jobs/{job_id}` | Read job status and the server-authored public outcome projection (no free-form model prose or host paths). |
-| `GET /v1/jobs/{job_id}/events` | Stream public job events as SSE until the job ends. |
-| `POST /v1/jobs/{job_id}/cancel` | Cancel a queued or running job and wait for active work to unwind. |
-| `GET /v1/jobs/{job_id}/bundle` | Re-verify both SQLite databases on disk against the published manifest and return path-free release metadata. Returns 409 until a valid release is available. |
+## Documentation and repository map
 
-To resume an SSE stream, send `Last-Event-ID` with the last event ID you received. The server sends events with greater IDs. You can also use the `after_seq` query parameter. Errors use RFC 9457 `application/problem+json`. Every response carries an `X-Request-ID` header.
+- [Quickstart](docs/quickstart.md) runs a job, follows it over HTTP and SSE, and grades an answer from the published release.
+- [Architecture](docs/concepts/architecture.md) defines the system boundaries, module rules and Contract A format.
+- [Operations and contracts](docs/guides/operations-and-contracts.md) covers auth, routing, job monitoring and release handoff.
+- [Python API](docs/reference/python-api.md) and [HTTP API](docs/reference/http-api.md) describe the public surfaces.
+- Directory guides for [source](src/ai_tutor_content_agent/README.md), [contract baselines](contracts/README.md), [tests](tests/README.md) and [docs](docs/README.md).
 
-Workspaces and releases are stored on disk. The job registry and SSE history live in the server process and reset on restart. See [ARCHITECTURE.md](ARCHITECTURE.md) for the release format and module boundaries.
-
-## Local verification
-
-On a shared host, prefix each command with `heavy-slot`. Tests use offline models and the pinned consumer.
+Preview the docs locally with `uv run mkdocs serve`. Run the quality gate from
+the repository root. Prefix each command with `heavy-slot` on a shared host.
 
 ```sh
 uv sync --locked
-uv run ruff format --check src tests
-uv run ruff check src tests
-uv run ty check src tests
+uv run ruff format --check src tests docs/examples
+uv run ruff check src tests docs/examples
+uv run ty check src tests docs/examples
 uv run pytest -q
+uv run mkdocs build --strict
 uv build
 ```

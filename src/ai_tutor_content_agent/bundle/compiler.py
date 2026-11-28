@@ -125,7 +125,7 @@ def _exists(path: Path) -> bool:
 
 
 def _open_regular_fd(dir_fd: int, name: str) -> int:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:
