@@ -676,10 +676,31 @@ async def test_concurrent_publish_same_destination_returns_conflict(
 
 
 def test_ensure_private_dir_creates_0700_and_rejects_loose_mode(tmp_path: Path) -> None:
-    from ai_tutor_content_agent.__main__ import _ensure_private_dir
+    from ai_tutor_content_agent.__main__ import _ensure_private_dir, _open_trusted_data_dir
 
-    ws = _ensure_private_dir(tmp_path / "workspaces")
+    data_dir = tmp_path / "app-data"
+    ws = _ensure_private_dir(data_dir / "workspaces")
+    assert (data_dir.stat().st_mode & 0o777) == 0o700
     assert (ws.stat().st_mode & 0o777) == 0o700
+
     ws.chmod(0o755)
     with pytest.raises(PermissionError, match="0700"):
         _ensure_private_dir(ws)
+    ws.chmod(0o700)
+
+    data_dir.chmod(0o775)
+    with pytest.raises(PermissionError, match="group/world writable"):
+        _ensure_private_dir(ws)
+    data_dir.chmod(0o700)
+
+    symlink_root = tmp_path / "linked-data"
+    symlink_root.symlink_to(data_dir)
+    with pytest.raises(OSError):
+        _open_trusted_data_dir(symlink_root)
+
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    symlink_ws = data_dir / "stage"
+    symlink_ws.symlink_to(outside)
+    with pytest.raises(OSError):
+        _ensure_private_dir(symlink_ws)

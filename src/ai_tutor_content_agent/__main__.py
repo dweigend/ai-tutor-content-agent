@@ -76,16 +76,39 @@ def _route_factory(data_dir: Path) -> ModelRouteFactory:
     )
 
 
-def _ensure_private_dir(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _open_trusted_data_dir(data_dir: Path) -> int:
+    data_dir.parent.mkdir(parents=True, exist_ok=True)
     created = False
     try:
-        os.mkdir(path, 0o700)
+        os.mkdir(data_dir, 0o700)
         created = True
     except FileExistsError:
         pass
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = os.open(data_dir, flags)
+    try:
+        if created:
+            os.fchmod(fd, 0o700)
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or (info.st_mode & 0o022) != 0:
+            raise PermissionError(
+                "Data directory must be owned by the current user and not group/world writable"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _ensure_private_subdir(root_fd: int, root_path: Path, name: str) -> Path:
+    created = False
+    try:
+        os.mkdir(name, 0o700, dir_fd=root_fd)
+        created = True
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, dir_fd=root_fd)
     try:
         if created:
             os.fchmod(fd, 0o700)
@@ -94,7 +117,15 @@ def _ensure_private_dir(path: Path) -> Path:
             raise PermissionError("Private runtime directory must be owner-only (0700)")
     finally:
         os.close(fd)
-    return path
+    return root_path / name
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    root_fd = _open_trusted_data_dir(path.parent)
+    try:
+        return _ensure_private_subdir(root_fd, path.parent, path.name)
+    finally:
+        os.close(root_fd)
 
 
 @dataclass(frozen=True)
@@ -158,8 +189,12 @@ class _RuntimeJobRunner:
         """Run the orchestrator and publish a passing release if requested."""
         cancel_event.check()
         source = self._source_dir(request)
-        workspace_dir = _ensure_private_dir(self.data_dir / "workspaces")
-        stage_base = _ensure_private_dir(self.data_dir / "stage")
+        root_fd = _open_trusted_data_dir(self.data_dir)
+        try:
+            workspace_dir = _ensure_private_subdir(root_fd, self.data_dir, "workspaces")
+            stage_base = _ensure_private_subdir(root_fd, self.data_dir, "stage")
+        finally:
+            os.close(root_fd)
         with SqliteWorkspace(workspace_dir / f"{job_id}.sqlite", request.course_id) as workspace:
             deps = OrchestratorDeps(
                 sources=self.sources,

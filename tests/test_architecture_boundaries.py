@@ -36,7 +36,8 @@ STDLIB = {
     "__main__": BASE_STDLIB | {"argparse", "asyncio", "os", "signal", "sys"},
     "sources": BASE_STDLIB | {"os", "stat"},
     "workspace": BASE_STDLIB | {"sqlite3", "threading"},
-    "bundle": BASE_STDLIB | {"ast", "fcntl", "graphlib", "os", "sqlite3", "tempfile", "xml"},
+    "bundle": BASE_STDLIB
+    | {"ast", "fcntl", "graphlib", "os", "sqlite3", "stat", "tempfile", "xml"},
     "agent": BASE_STDLIB | {"asyncio", "os", "stat", "threading", "time"},
     "api": BASE_STDLIB | {"asyncio", "http", "ipaddress", "secrets"},
 }

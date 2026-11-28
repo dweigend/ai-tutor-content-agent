@@ -1361,3 +1361,34 @@ def test_material_id_disclosing_private_rule_is_blocked(snapshot: WorkspaceSnaps
     leaked_id = snapshot.materials[0].model_copy(update={"id": "exact_choice-hint"})
     updated = snapshot.model_copy(update={"materials": (leaked_id,)})
     assert "spoiler" in {f.code for f in verify_snapshot(updated)}
+
+
+@pytest.mark.parametrize("tamper", ["symlink_dir", "symlink_file", "directory_as_file"])
+def test_verify_published_uses_nofollow_regular_descriptors(
+    snapshot: WorkspaceSnapshot, tmp_path: Path, tamper: str
+) -> None:
+    from ai_tutor_content_agent.bundle.contracts import ReleaseIntegrityError
+
+    compiler = ContractABundleCompiler()
+    report = _stage(snapshot, tmp_path / "stage")
+    release = compiler.publish_staged(report, release_dir=tmp_path / "release")
+    release_dir = Path(release.release_dir)
+
+    if tamper == "symlink_dir":
+        linked = tmp_path / "linked-release"
+        linked.symlink_to(release_dir)
+        target = release.model_copy(update={"release_dir": str(linked)})
+    elif tamper == "symlink_file":
+        public = release_dir / "public.sqlite"
+        moved = tmp_path / "outside.sqlite"
+        public.rename(moved)
+        public.symlink_to(moved)
+        target = release
+    else:
+        public = release_dir / "public.sqlite"
+        public.unlink()
+        public.mkdir()
+        target = release
+
+    with pytest.raises(ReleaseIntegrityError):
+        compiler.verify_published(target)

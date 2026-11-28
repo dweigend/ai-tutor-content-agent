@@ -120,6 +120,63 @@ def test_commit_history_hygiene() -> None:
     assert not violations, "\n".join(violations)
 
 
+def _git_objects() -> dict[str, set[str]]:
+    listing = subprocess.check_output(
+        ["git", "rev-list", "--objects", "--all"], cwd=ROOT, text=True
+    )
+    objects: dict[str, set[str]] = {}
+    for line in listing.splitlines():
+        oid, _, rel_path = line.partition(" ")
+        if oid:
+            objects.setdefault(oid, set())
+            if rel_path:
+                objects[oid].add(rel_path)
+    return objects
+
+
+def _iter_git_blobs(oids: list[str]) -> list[tuple[str, bytes]]:
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input=("".join(f"{oid}\n" for oid in oids)).encode("ascii"),
+        capture_output=True,
+        check=True,
+        cwd=ROOT,
+    )
+    stream = proc.stdout
+    blobs: list[tuple[str, bytes]] = []
+    pos = 0
+    total = len(stream)
+    while pos < total:
+        nl = stream.index(b"\n", pos)
+        oid, kind, size_text = stream[pos:nl].decode("ascii").split()
+        pos = nl + 1
+        size = int(size_text)
+        payload = stream[pos : pos + size]
+        pos += size + 1
+        if kind == "blob" and b"\0" not in payload:
+            blobs.append((oid, payload))
+    return blobs
+
+
+def test_git_blob_history_hygiene() -> None:
+    if not (ROOT / ".git").exists():
+        return
+    objects = _git_objects()
+    violations = [
+        f"object {oid[:12]} path: {label}"
+        for oid, paths in sorted(objects.items())
+        for rel_path in sorted(paths)
+        for _, label in _text_violations(rel_path)
+    ]
+    for oid, payload in _iter_git_blobs(sorted(objects)):
+        text = payload.decode("utf-8", errors="replace")
+        matches = _text_violations(text)
+        if ".env.example" in objects.get(oid, set()):
+            matches.extend(_env_example_violations(text))
+        violations.extend(f"blob {oid[:12]}:{line_no}: {label}" for line_no, label in matches)
+    assert not violations, "\n".join(violations)
+
+
 CO_AUTHOR = "Co-Authored" + "-By:"
 SIGNED_OFF = "Signed-Off" + "-By:"
 

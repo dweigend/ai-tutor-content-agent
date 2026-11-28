@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import stat
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing, nullcontext
 from hashlib import file_digest, sha256
@@ -123,28 +124,55 @@ def _exists(path: Path) -> bool:
     return path.is_symlink() or path.exists()
 
 
-def _verify_files(directory: Path) -> ReleaseManifest:
-    if directory.is_symlink() or not directory.is_dir():
-        raise ValueError("Staged release must be a regular directory")
-    if {path.name for path in directory.iterdir()} != _RELEASE_FILES:
-        raise ValueError("Staged release must contain exactly the three Contract A files")
-    for name in _RELEASE_FILES:
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
+def _open_regular_fd(dir_fd: int, name: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"Staged {name} must be a regular file") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"Staged {name} must be a regular file")
-    manifest = ReleaseManifest.model_validate_json((directory / "manifest.json").read_bytes())
-    if manifest.model_fields_set != ReleaseManifest.model_fields.keys():
-        raise ValueError("Manifest is missing required Contract A fields")
-    if not all(
-        valid_identifier(value)
-        for value in (manifest.course_id, manifest.revision, manifest.release_revision)
-    ):
-        raise ValueError("Manifest identifiers must contain 1 to 128 characters")
-    if _hash_file(directory / manifest.public_file) != manifest.public_sha256:
-        raise ValueError("Public database SHA-256 mismatch")
-    if _hash_file(directory / manifest.private_file) != manifest.private_sha256:
-        raise ValueError("Private database SHA-256 mismatch")
-    return manifest
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_regular_at(dir_fd: int, name: str) -> bytes:
+    with os.fdopen(_open_regular_fd(dir_fd, name), "rb") as source:
+        return source.read()
+
+
+def _hash_regular_at(dir_fd: int, name: str) -> str:
+    with os.fdopen(_open_regular_fd(dir_fd, name), "rb") as source:
+        return file_digest(source, "sha256").hexdigest()
+
+
+def _verify_files(directory: Path) -> ReleaseManifest:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(directory, dir_flags)
+    except OSError as exc:
+        raise ValueError("Staged release must be a regular directory") from exc
+    try:
+        if set(os.listdir(dir_fd)) != _RELEASE_FILES:
+            raise ValueError("Staged release must contain exactly the three Contract A files")
+        manifest = ReleaseManifest.model_validate_json(_read_regular_at(dir_fd, "manifest.json"))
+        if manifest.model_fields_set != ReleaseManifest.model_fields.keys():
+            raise ValueError("Manifest is missing required Contract A fields")
+        if not all(
+            valid_identifier(value)
+            for value in (manifest.course_id, manifest.revision, manifest.release_revision)
+        ):
+            raise ValueError("Manifest identifiers must contain 1 to 128 characters")
+        if _hash_regular_at(dir_fd, manifest.public_file) != manifest.public_sha256:
+            raise ValueError("Public database SHA-256 mismatch")
+        if _hash_regular_at(dir_fd, manifest.private_file) != manifest.private_sha256:
+            raise ValueError("Private database SHA-256 mismatch")
+        return manifest
+    finally:
+        os.close(dir_fd)
 
 
 def _manifest_fingerprint(manifest: ReleaseManifest) -> str:
