@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-tutor-content-agent"
+version = "0.1.0"
+description = "Course preparation and verified bundle publishing for AI Tutor"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.10,<3",
+  "pydantic-ai-slim[openai,openrouter]==2.76.0",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.34,<1",
+  "pyyaml>=6.0,<7",
+]
+
+[project.optional-dependencies]
+pdf = ["pypdf>=5.0,<7"]
+
+[project.scripts]
+ai-tutor-content-agent = "ai_tutor_content_agent.__main__:main"
+
+[dependency-groups]
+dev = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=0.24", "ruff", "ty"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_tutor_content_agent"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C901", "D", "ANN", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Use concrete types or object instead of typing.Any."
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
