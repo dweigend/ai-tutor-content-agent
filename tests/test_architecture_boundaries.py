@@ -296,3 +296,10 @@ def test_contracts_module_cannot_reexport_concrete_siblings() -> None:
 
 def test_regular_attribute_lookup_is_allowed() -> None:
     assert not _dynamic_references(ast.parse('getattr(item, "name")'))
+
+
+@pytest.mark.parametrize("area", ["sources", "workspace"])
+def test_contract_package_initializers_contain_only_docstrings(area: str) -> None:
+    tree = ast.parse((PACKAGE_ROOT / area / "__init__.py").read_bytes())
+    assert ast.get_docstring(tree)
+    assert len(tree.body) == 1
