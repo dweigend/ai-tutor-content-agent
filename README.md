@@ -9,13 +9,13 @@ publishes only after a deterministic verification gate passes.
 ```mermaid
 flowchart LR
     SOURCES["Local course sources"] --> CONTENT["ai-tutor-content-agent"]
-    CONTENT -->|"Contract A v1 release"| CORE["ai-tutor-core"]
-    CORE <-->|"Tutoring HTTP and SSE"| APP["ai-tutor-app"]
+    CONTENT -->|"Verified Contract A v1 bundle"| CORE["ai-tutor-core"]
 ```
 
 - [AI Tutor Core](https://github.com/dweigend/ai-tutor-core) reads releases and runs tutoring sessions.
-- [AI Tutor App](https://github.com/dweigend/ai-tutor-app) drives tutoring sessions over the core API.
+- [AI Tutor App](https://github.com/dweigend/ai-tutor-app) is the learner interface. Its public HTTP client still uses the earlier tutor endpoints. Direct integration with Core's session API is pending.
 - [AI Tutor Bench](https://github.com/dweigend/ai-tutor-bench) contains the evaluation tooling.
+- [Scaffolding Coach](https://github.com/dweigend/scaffolding-coach) documents an experiment in guiding a tutor model with a separate coaching model.
 
 ## Five runtime modules
 

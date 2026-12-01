@@ -71,6 +71,10 @@ Every check uses `rule_version = 1`. In each JSON `rule_payload`, `task_id` is t
 
 An open payload is `{"task_id": "<exercise_id>"}` with an optional `aspect_id`. It carries no grading fields. The grader returns `unverifiable_or_alternative` and preserves task attribution.
 
+`transfer_family` is optional metadata on a check. The compiler exposes the
+exercise's family in `practice_families` and defaults to the exercise ID when
+no family is assigned. Explicit assignments for the same exercise must agree.
+
 The verifier checks DAG acyclicity, source-span grounding, the restricted template and expression calculator, and spoilers. It raises an `inventory_source_root` finding if the current source root differs from the one pinned by the inventory. Public reads use only `public.sqlite`. The compiler stages a verified revision under `stage/<job_id>/<verification_id>/`. Publication atomically renames that directory on the same filesystem without rebuilding it.
 
 ## Orchestrator

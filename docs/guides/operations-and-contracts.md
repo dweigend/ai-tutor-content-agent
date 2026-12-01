@@ -58,6 +58,21 @@ job's PydanticAI `UsageLimits`. If the Editor still requests changes after the
 last round, the tool quarantines the target. If the shared budget runs out,
 the job escalates the issue as a blocked outcome.
 
+## Author for understanding, transfer and creative application
+
+- **Understanding.** Apply Mayer's coherence and segmenting principles by
+  keeping each explanation focused and breaking it into manageable parts.
+  Use prompts that surface common misconceptions, worked examples that show
+  the reasoning, and contrasting examples that make the boundaries clear.
+- **Transfer.** Vary the context and ask learners to compare contrasting cases
+  so they can identify the principle and recognize when it applies. Use
+  `transfer_family` to group related variants so Core can select a task from
+  an unseen family for a delayed, unassisted check.
+- **Open and creative application.** Use the `open` rule for tasks where
+  learners devise their own approaches. Leave room for multiple valid
+  solutions and ask learners to explain their choices and reflect on the
+  trade-offs. The grader returns `unverifiable_or_alternative` for these answers.
+
 ## Submit and follow a job
 
 1. Submit `POST /v1/jobs` with a source directory relative to the configured
