@@ -11,30 +11,15 @@ Read [docs/concepts/architecture.md](docs/concepts/architecture.md) before chang
 
 ## Git Workflow
 
-Develop on `main` in small, verified checkpoint commits. Never force-push or rewrite history.
+Develop on `main` in small, verified checkpoint commits. Get David's approval to push or publish. Never force-push or rewrite history. Preserve others' work and backups. Use a worktree only for two concurrent writers with overlapping changes.
 
-## Orchestration & Quality Governance
-
-- The orchestrator owns goals, contracts, sequencing, acceptance checks, and checkpoint commits. Delegate bounded implementation packages to builders.
-- Default reasoning is `medium`, with a ceiling of `high`. Use `gpt-6.2-sol` for implementation.
-- Run an independent multi-provider Council at milestones, with at most two rounds. Builders cannot review their own work.
-- Run adversarial `gpt-6.2-astra` audits at `high` for core milestones. Periodically check the live code against [docs/concepts/architecture.md](docs/concepts/architecture.md) for boundary drift and unnecessary complexity.
+Run a focused Council only for a merge to `main`, a release, an architecture milestone, or David's explicit request.
 
 ## Code & Verification Standards
 
 Use Python 3.12+, `uv`, and Pydantic v2. Use strict type hints without `Any`, flat control flow, Google-style docstrings, and Ruff `C901 <= 10`. Tests set `pydantic_ai.models.ALLOW_MODEL_REQUESTS = False` at startup. Local and CI verification cost USD 0.00 in external API and GPU calls.
 
-Run all mandatory local checks (prefix each command with `heavy-slot` on a shared host):
-
-```sh
-uv sync --locked
-uv run ruff format --check src tests docs/examples
-uv run ruff check src tests docs/examples
-uv run ty check src tests docs/examples
-uv run pytest -q
-uv run mkdocs build --strict
-uv build
-```
+Run the relevant existing checks for each change. Run the full CI check set at integration, including strict docs and package builds. Prefix checks with `heavy-slot` on a shared host. Follow the global `test-audit` skill at `~/.agents/skills/test-audit/SKILL.md`.
 
 The suite enforces public repository hygiene in `tests/test_repo_hygiene.py`.
 
